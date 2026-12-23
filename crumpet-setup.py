@@ -47,11 +47,20 @@ S = H + "/sys"
 BB = "/sbin/root-adb/busybox"
 WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
 STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
+HUB_TIP = "If USB keeps dropping or never shows up, try a plain USB 2.0 hub between the PC and the Echo."
 UDEV = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", ATTR{idProduct}=="0c01", MODE="0666"'
 
 
 class Stop(Exception):
     """A clean stop with a message for the person."""
+
+
+class Dropped(Stop):
+    """The ADB connection went away. Often worth another try."""
+
+    def __init__(self, detail=""):
+        super().__init__("The connection to the Echo dropped. Leave it powered, wait a minute, and run the same command again. "
+                         + HUB_TIP + (f"\n({detail[:200]})" if detail else ""))
 
 
 def say(text=""):
@@ -118,11 +127,22 @@ class Rig:
         self.note("RUN " + " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                 cwd=self.installer)
-        lines = []
+        lines, blocks = [], 0
         for line in proc.stdout:
             lines.append(line)
-            if show:
-                print("    " + line.rstrip(), flush=True)
+            if not show:
+                continue
+            if "block-scratch.bin" in line and "pushed" in line:
+                # The installer sends one of these per flash block. Show a counter; the log keeps every line.
+                blocks += 1
+                print(f"\r    writing and checking block {blocks} (often around 40)", end="", flush=True)
+                continue
+            if blocks:
+                print()
+                blocks = 0
+            print("    " + line.rstrip(), flush=True)
+        if blocks:
+            print()
         proc.stdout.close()
         code = proc.wait()
         self.note(("[output has serials or codes: not logged] " if private else "".join(lines)) + f"(exit {code})")
@@ -137,19 +157,24 @@ class Rig:
         return self._run([self.python, "-u", str(HOOK), str(self.installer), str(ADDONS), *map(str, args)], show, False)
 
     def adb(self, *args, timeout=120):
-        proc = subprocess.run([self.adb_path, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        try:
+            proc = subprocess.run([self.adb_path, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        except subprocess.TimeoutExpired:
+            return 124, "error: timed out"
         return proc.returncode, (proc.stdout + proc.stderr).replace("\r", "").strip()
 
     def shell(self, dev, command):
         code, out = self.adb("-s", dev, "shell", command)
         shown = re.sub(r"( psk ).*", r"\1<hidden>", command)[:300]    # never log Wi-Fi keys
         self.note(f"[{dev}] {shown} -> {code} {out[:600]}")
+        if code and re.match(r"(adb: )?error: (timed out|closed|protocol|device|no devices|more than|connect|failed)", out):
+            raise Dropped(out)
         return out
 
     def push(self, dev, local, remote):
         code, out = self.adb("-s", dev, "push", str(local), remote, timeout=300)
         if code:
-            raise Stop(f"Copying {Path(local).name} to the Echo failed: {out}")
+            raise Dropped(f"copying {Path(local).name}: {out}")
 
     def devices(self):
         return re.findall(r"^(\S+)\s+(recovery|device|offline|unauthorized)\b", self.adb("devices")[1], re.M)
@@ -281,10 +306,13 @@ def usb_root(rig, state, wait=0):
             usb = [s for s in usb if s == state["serial"]]
         if len(usb) > 1:
             raise Stop("More than one Android device is on USB. Unplug the others and run this again.")
-        if usb and "uid=0" in rig.shell(usb[0], "id"):
-            if rig.shell(usb[0], "getprop ro.product.device") != "crumpet":
-                raise Stop("The device on USB isn't a crumpet. Nothing was changed.")
-            return usb[0]
+        try:
+            if usb and "uid=0" in rig.shell(usb[0], "id"):
+                if rig.shell(usb[0], "getprop ro.product.device") != "crumpet":
+                    raise Stop("The device on USB isn't a crumpet. Nothing was changed.")
+                return usb[0]
+        except Dropped:
+            pass
         if wait <= 0:
             return None
         wait -= 5
@@ -294,8 +322,36 @@ def usb_root(rig, state, wait=0):
 def need_usb(rig, state):
     dev = usb_root(rig, state, wait=30)
     if not dev:
-        raise Stop("The Echo isn't answering as root over USB. Power it up normally, wait 3 minutes, run this again.")
+        raise Stop("The Echo isn't answering as root over USB. Power it up normally, wait 3 minutes, run this again.\n" + HUB_TIP)
     return dev
+
+
+def wifi_root(rig, state):
+    """The same Echo's address over Wi-Fi if it answers there as root, or None."""
+    if not state.get("ip") or not state.get("ro_serial"):
+        return None
+    dev = f"{state['ip']}:5555"
+    rig.adb("disconnect", dev, timeout=10)
+    rig.adb("connect", dev, timeout=15)
+    if (dev, "device") not in rig.devices():
+        return None
+    try:
+        # An IP address can move to another device, so check it really is the Echo we just set up
+        if rig.shell(dev, "getprop ro.serialno") == state["ro_serial"] and "uid=0" in rig.shell(dev, "id"):
+            return dev
+    except Dropped:
+        pass
+    return None
+
+
+def any_root(rig, state, wait=0):
+    """Wi-Fi first, because USB on these is often flaky once Fire OS is running. Then USB."""
+    while True:
+        dev = wifi_root(rig, state) or usb_root(rig, state)
+        if dev or wait <= 0:
+            return dev
+        wait -= 10
+        rig.sleep(5)
 
 
 def adb_key(rig):
@@ -364,7 +420,7 @@ Put the Echo into Fastboot (wiring: docs/HARDWARE.md):
                            f"  echo '{UDEV}' | sudo tee /etc/udev/rules.d/61-crumpet.rules && sudo udevadm control --reload")
             rig.sleep(2)
         else:
-            say("Not seen yet (USB 0bb4:0c01). Check the wires and try the button again. Ctrl+C stops.")
+            say("Not seen yet (USB 0bb4:0c01). Check the wires and try the button again. Ctrl+C stops.\n" + HUB_TIP)
     if info.get("board") != "crumpet":
         raise Stop(f"This is a {info.get('board')}, not a crumpet. Nothing was changed.")
     build = info["fastboot"].get("lk_build_desc")
@@ -384,7 +440,7 @@ def step_recovery(rig, folder, state):
     if rig.tool("run_echo_fastboot.py", "--bundle", rig.bundle, "--adb", rig.adb_path, "--execute", private=True)[0]:
         state["done"] = []
         save_state(folder, state)
-        raise Stop("The recovery didn't start. Nothing was written. Unplug mains, then run this again.")
+        raise Stop("The recovery didn't start. Nothing was written. Unplug mains, then run this again.\n" + HUB_TIP)
 
 
 def step_backup(rig, folder, state):
@@ -438,7 +494,9 @@ def step_install(rig, folder, state):
 This is the step that writes to flash: the boot chain, and boot_{state['target']}.
   - It can brick the Echo for good, especially if power is lost. Most of these have no rescue mode.
   - Backup: {state['backup']}
-  - The installer undoes itself if a write fails. If it says ROLLBACK INCOMPLETE, keep the Echo powered.""")
+  - The installer undoes itself if a write fails. If it says ROLLBACK INCOMPLETE, keep the Echo powered.
+  - It takes several minutes. At the end the Echo switches itself off, and its lights can freeze first. That's normal:
+    don't unplug anything until this says it's installed.""")
     confirm("Mains and USB both solid?", "WRITE")
     work = folder / f"install-{stamp()}"
     state["install_started"] = str(work)
@@ -460,7 +518,7 @@ def step_boot(rig, folder, state):
     say("Waiting for it to boot (up to 5 minutes)...")
     serial = usb_root(rig, state, wait=300)
     if not serial:
-        raise Stop("No root over USB yet. Give it a few minutes, then run this again.")
+        raise Stop("No root over USB yet. Give it a few minutes, then run this again.\n" + HUB_TIP)
     state["serial"] = serial
     say(f"Rooted and booted, slot {rig.shell(serial, 'getprop ro.boot.slot_suffix')}.")
 
@@ -473,6 +531,7 @@ def wifi_ip(rig, dev):
 
 def step_wifi(rig, folder, state):
     dev = need_usb(rig, state)
+    state["ro_serial"] = rig.shell(dev, "getprop ro.serialno")
     mac = rig.shell(dev, "cat /sys/class/net/wlan0/address").upper()
     say(f"\nThe Echo's Wi-Fi address (MAC): {mac}\nAt your router: block that MAC from the INTERNET (not from your own network), and "
         "reserve it an IP.\nWithout the block, an Amazon update could undo all of this.")
@@ -510,8 +569,30 @@ def step_wifi(rig, folder, state):
     say(f"On Wi-Fi at {ip}.")
 
 
+def copy_hassmic(rig, dev, files, conf):
+    """Copy and check everything. The old copy stays in use until the new one is complete, so this is safe to repeat."""
+    rig.shell(dev, "for p in $(pidof hassmic); do kill $p; done")
+    rig.shell(dev, f"rm -rf {S}.new; mkdir -p {S}.new")
+    for local, name in files:
+        rig.push(dev, local, f"{S}.new/{name}")
+    rig.shell(dev, f"grep -q ^LED_CUSTOM=0 {S}.new/device.conf || echo LED_CUSTOM=0 >> {S}.new/device.conf")
+    # Fire OS's own chmod ignores "chmod 755 ." without saying so; busybox's works
+    rig.shell(dev, f"cd {S}.new && chown -R 0:0 . && chmod 0644 * && chmod 0755 hassmic runas plugrun otatool "
+                   f"mixcap mixplay pryon_test *.sh && {BB} chmod 755 {S}.new")
+    rig.shell(dev, f"rm -rf {S}.old; [ -d {S} ] && mv {S} {S}.old; mv {S}.new {S} && rm -rf {S}.old")
+    if rig.shell(dev, f"{BB} stat -c %A {S}; {BB} find {S} -perm -o+w -o -perm -g+w").splitlines() != ["drwxr-xr-x"]:
+        raise Stop("hassmic's files have the wrong permissions, so the launcher would refuse them. It isn't switched on.")
+    if "No such" in rig.shell(dev, f"ls {S}/main.sh {S}/hassmic {S}/device.conf {S}/lockdown.sh 2>&1"):
+        raise Stop("Some hassmic files didn't arrive. It isn't switched on.")
+    groups = rig.shell(dev, f"grep ^DAEMON_GROUPS= {S}/device.conf").partition("=")[2]
+    if "uid=5100" not in rig.shell(dev, f"{S}/runas puffin {groups} id"):
+        raise Stop("hassmic's user check failed. It isn't switched on.")
+    rig.push(dev, conf, f"{H}/hassmic.conf")          # this file is the on switch, so it goes last
+    rig.shell(dev, f"chown 0:0 {H} {H}/hassmic.conf; {BB} chmod 755 {H}; {BB} chmod 644 {H}/hassmic.conf")
+
+
 def step_hassmic(rig, folder, state):
-    dev = need_usb(rig, state)
+    dev = any_root(rig, state, wait=60) or need_usb(rig, state)
     if "No such" in rig.shell(dev, "ls /sbin/root-adb/hassmic.sh 2>&1"):
         raise Stop("This Echo's boot image has no hassmic launcher, so hassmic would never start.")
     source = newest("hassmic-crumpet*.zip")
@@ -525,37 +606,34 @@ def step_hassmic(rig, folder, state):
                          b'exec /sbin/root-adb/busybox sh /sbin/root-adb/hassmic.sh "$@"\n')
         conf.write_bytes(b"# Delete this file and reboot = stock Fire OS with Alexa.\n"
                          b"# ADB_WIFI=1: leave ADB over Wi-Fi open (your own network only, key required).\nADB_WIFI=1\n")
-        say(f"Copying hassmic ({source.name}, {len(files) + 1} files)...")
-        rig.shell(dev, "for p in $(pidof hassmic); do kill $p; done")
-        rig.shell(dev, f"rm -rf {S}.new; mkdir -p {S}.new")
-        for local, name in files + [(boot, "boot.sh")]:
-            rig.push(dev, local, f"{S}.new/{name}")
-        rig.shell(dev, f"grep -q ^LED_CUSTOM=0 {S}.new/device.conf || echo LED_CUSTOM=0 >> {S}.new/device.conf")
-        # Fire OS's own chmod ignores "chmod 755 ." without saying so; busybox's works
-        rig.shell(dev, f"cd {S}.new && chown -R 0:0 . && chmod 0644 * && chmod 0755 hassmic runas plugrun otatool "
-                       f"mixcap mixplay pryon_test *.sh && {BB} chmod 755 {S}.new")
-        rig.shell(dev, f"rm -rf {S}.old; [ -d {S} ] && mv {S} {S}.old; mv {S}.new {S} && rm -rf {S}.old")
-        if rig.shell(dev, f"{BB} stat -c %A {S}; {BB} find {S} -perm -o+w -o -perm -g+w").splitlines() != ["drwxr-xr-x"]:
-            raise Stop("hassmic's files have the wrong permissions, so the launcher would refuse them. It isn't switched on.")
-        if "No such" in rig.shell(dev, f"ls {S}/main.sh {S}/hassmic {S}/device.conf {S}/lockdown.sh 2>&1"):
-            raise Stop("Some hassmic files didn't arrive. It isn't switched on.")
-        groups = rig.shell(dev, f"grep ^DAEMON_GROUPS= {S}/device.conf").partition("=")[2]
-        if "uid=5100" not in rig.shell(dev, f"{S}/runas puffin {groups} id"):
-            raise Stop("hassmic's user check failed. It isn't switched on.")
-        rig.push(dev, conf, f"{H}/hassmic.conf")          # this file is the on switch, so it goes last
-        rig.shell(dev, f"chown 0:0 {H} {H}/hassmic.conf; {BB} chmod 755 {H}; {BB} chmod 644 {H}/hassmic.conf")
+        files.append((boot, "boot.sh"))
+        for attempt in range(1, 4):
+            say(f"Copying hassmic over {'Wi-Fi' if ':' in dev else 'USB'} ({source.name}, {len(files)} files)...")
+            try:
+                copy_hassmic(rig, dev, files, conf)
+                break
+            except Dropped:
+                if attempt == 3:
+                    raise
+                say("The connection dropped. Reconnecting and starting the copy again...")
+                dev = any_root(rig, state, wait=120)
+                if not dev:
+                    raise
     say("Restarting the Echo and waiting for hassmic (up to 8 minutes)...")
     rig.adb("-s", dev, "reboot")
     rig.sleep(30)
-    dev = usb_root(rig, state, wait=240)
+    dev = any_root(rig, state, wait=240)
     if not dev:
-        raise Stop("It hasn't come back over USB. Give it a few minutes and run this again.")
+        raise Stop("It hasn't come back over Wi-Fi or USB. Give it a few minutes and run this again.")
     for _ in range(48):
-        # 0x65C5 = port 26053, state 0A = listening
-        if ":65C5" in rig.shell(dev, "grep -E ':65C5 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"):
-            state["ip"] = wifi_ip(rig, dev) or state.get("ip")
-            say("hassmic is running.")
-            return
+        try:
+            # 0x65C5 = port 26053, state 0A = listening
+            if ":65C5" in rig.shell(dev, "grep -E ':65C5 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"):
+                state["ip"] = wifi_ip(rig, dev) or state.get("ip")
+                say("hassmic is running.")
+                return
+        except Dropped:
+            dev = any_root(rig, state, wait=60) or dev
         rig.sleep(5)
     say(rig.shell(dev, f"tail -30 {H}/boot.log; logcat -d -s rootadb-hassmic | tail -10"))
     raise Stop("hassmic didn't start. Its log is above.")
@@ -609,7 +687,7 @@ def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
 
 def redact(text, state):
     """Take out what identifies this Echo, this PC's user or their network."""
-    for value, label in ((state.get("serial"), "serial"), (state.get("idme_sha256"), "echo-id"), (str(Path.home()), "home")):
+    for value, label in ((state.get("serial"), "serial"), (state.get("ro_serial"), "serial"), (state.get("idme_sha256"), "echo-id"), (str(Path.home()), "home")):
         if value:
             text = text.replace(value, f"[{label}]")
     for pattern, label in (

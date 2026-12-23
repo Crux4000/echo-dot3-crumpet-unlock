@@ -11,14 +11,14 @@ has no recovery path on these units.
 | Variant | Status | IDME container offset | Speaker amp (DTB node) | Notes |
 |---|---|---|---|---|
 | `mp-prq` | ✅ reference unit | `0x1C0000` | `tas5770@34` (i2c-2 `0x34`) | The unit this guide was written on |
-| `pvt` | ⚠️ expected-OK, report wanted | `0x180000` | `tas2770@44` (i2c-2 `0x44`) | Shares preloader / TEE1 / LK byte-for-byte with `mp-prq`; differs only above the unlock |
+| `pvt` | ✅ one full run reported ([#1](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1)) | `0x180000` | `tas2770@44` (i2c-2 `0x44`) | Shares preloader / TEE1 / LK byte-for-byte with `mp-prq`; differs only above the unlock |
 | anything else | ⛔ refused | — | — | Needs a device report before it's added |
 
 **Why `pvt` and `mp-prq` share an unlock path:** the preloader, TEE1 and LK partitions are
 byte-for-byte identical across the two, and the unlock only writes within those stages. The
 differences (IDME offset, the speaker-amp node) sit *above* the unlock, so the same validated
-write is expected to be safe on both. "Expected" is not "verified" — if yours is `pvt`,
-please file a report.
+write is expected to be safe on both. One `pvt` unit has now done the full install and works. More reports are
+still welcome.
 
 **Variant detection is by magic, not by a hardcoded offset.** The IDME identity container is
 located by scanning for its `beefdeed2.1` magic rather than assuming a fixed offset, so a

@@ -12,8 +12,9 @@ You need a soldering iron, a PC with Python 3.9+, and an Echo you're prepared to
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: not yet run start to finish on a real Echo.** The individual steps have worked on real units with earlier
-> tools. This version has only been tested against a simulated Echo and the installer's own test suite.
+> **Status: early test version.** One `pvt` Echo has been through all nine steps with beta 1 and works in Home Assistant
+> ([report](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1), thanks **@dzatoah**). No `mp-prq` Echo has done a
+> full run yet, and the changes since beta 1 have only been tested against a simulated Echo.
 
 ## Testers wanted
 
@@ -42,7 +43,7 @@ yourself, and `crumpet-setup.py` checks it's a version that has been looked at h
 | **5 install** | **Only after you type `WRITE`** | **Yes** |
 | 6 boot | Normal boot, now rooted | No |
 | 7 wifi | Joins your Wi-Fi | Settings only |
-| 8 hassmic | Installs the satellite and checks it's running | `/data` only |
+| 8 hassmic | Installs the satellite over Wi-Fi (or USB) and checks it's running | `/data` only |
 | 9 done | Tells you what to do in Home Assistant | No |
 
 If it stops, fix what it says and run the same command again. It picks up where it left off.
@@ -68,6 +69,17 @@ it up in the Alexa app and letting it take **one** Amazon update moved it to the
 That one update leaves the new bootloader in slot B and the old one in slot A. **Installer v1.0.3 can't handle that mix**, so
 the plan step stops there with nothing written. Don't use `--no-button-fastboot` to force it: an owner who did, and stopped
 before root, was left with no way back in.
+
+## If something looks wrong
+
+- **USB never shows up, or keeps dropping:** put a plain **USB 2.0 hub** between the PC and the Echo. The soldered wires can't
+  always carry high-speed USB, and a cheap hub fixed it for one tester. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **The lights freeze at the end of step 5:** normal. The Echo is switching itself off. Wait for the setup to say it's done.
+- **Step 8 goes over USB, not Wi-Fi:** the PC has to be on the same network as the Echo. USB still works, it's just less
+  reliable.
+- **Music Assistant asks for a pairing token:** it isn't printed on the Echo. A tester found it in Home Assistant: turn on
+  **Sendspin pairing token** for the Echo in the ESPHome integration. They were on Home Assistant 2026.11+ and Music
+  Assistant 2.10.9+.
 
 ## Block it at the router
 

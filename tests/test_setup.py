@@ -1,6 +1,8 @@
 """crumpet-setup.py against a pretend Echo: order, stops and resume. No hardware, no installer needed."""
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import struct
 import sys
@@ -15,7 +17,7 @@ spec = importlib.util.spec_from_file_location("crumpet_setup", ROOT / "crumpet-s
 cs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cs)
 
-IDME, USB = "a" * 64, "G0TESTSERIAL"
+IDME, USB, WIFI = "a" * 64, "G0TESTSERIAL", "10.0.0.9:5555"
 BODY = b"good bootloader"
 GOOD = struct.pack("<2I", 0x58881688, len(BODY)).ljust(512, b"\0") + BODY + b"\xff"
 
@@ -25,14 +27,25 @@ class FakeRig:
         self.log, self.mode, self.build, self.board = log, "fastboot", cs.GOOD_LK, "crumpet"
         self.adb_path, self.calls, self.pushed, self.commands = "adb", [], [], []
         self.idme, self.install_ok, self.hassmic_up = IDME, True, True
+        self.wifi = self.usb = True; self.joined = False; self.wifi_serial = USB; self.drops = 0; self.pushed_to = []
         self.lk = {"lk_a": GOOD, "lk_b": GOOD}
         self.key = self.bundle = self.installer = Path("x")
 
     def sleep(self, _): pass
-    def adb(self, *args, **_): return 0, ""
-    def push(self, dev, local, remote): self.pushed.append(remote)
+    def adb(self, *args, **_):
+        if args[0] == "connect": self.joined = self.wifi
+        if args[0] == "disconnect": self.joined = False
+        return 0, ""
+
+    def push(self, dev, local, remote):
+        if self.drops:
+            self.drops -= 1
+            raise cs.Dropped("error: closed")
+        self.pushed.append(remote); self.pushed_to.append(dev)
 
     def devices(self):
+        if self.mode == "normal":
+            return [(USB, "device")] * self.usb + [(WIFI, "device")] * self.joined
         return {"recovery": [(cs.RECOVERY, "recovery")], "normal": [(USB, "device")]}.get(self.mode, [])
 
     def tool(self, name, *args, **_):
@@ -66,6 +79,7 @@ class FakeRig:
         return 0, ""
 
     def shell(self, dev, cmd):
+        if "ro.serialno" in cmd: return self.wifi_serial if dev == WIFI else USB
         for key, answer in (("/proc/mtd", 'mtd6: 00040000 00040000 "idme_nand"'), ("sha256sum /dev", self.idme + "  x"),
                             ("ro.product.device", "crumpet"), ("wlan0/address", "aa:bb"), ("runas puffin", "uid=5100"),
                             ("DAEMON_GROUPS", "DAEMON_GROUPS=1"), ("stat -c %A", "drwxr-xr-x"),
@@ -132,6 +146,34 @@ class Setup(unittest.TestCase):
         self.go()
         self.assertEqual(len(self.rig.writes()), 1)
 
+    def test_hassmic_goes_over_wifi_and_falls_back_to_usb(self):
+        self.go()
+        self.assertEqual(set(self.rig.pushed_to), {WIFI})
+        for change in (dict(wifi=False), dict(wifi_serial="SOMEONE-ELSE")):     # no Wi-Fi route, or the IP is another device
+            self.rig = FakeRig(self.base / "log")
+            vars(self.rig).update(change)
+            cs.run("e" + str(len(change)) + next(iter(change)), rig=self.rig, base=self.base)
+            self.assertEqual(set(self.rig.pushed_to), {USB})
+
+    def test_usb_may_vanish_once_wifi_is_up(self):
+        real = cs.step_wifi
+        with mock.patch.object(cs, "step_wifi", lambda *a: (real(*a), setattr(self.rig, "usb", False))):
+            self.go()
+        self.assertEqual(set(self.rig.pushed_to), {WIFI})
+
+    def test_dropped_copy_starts_again_and_never_switches_on_half_a_copy(self):
+        self.rig.drops = 2
+        self.go()
+        self.assertEqual(sum(p.endswith("hassmic.conf") for p in self.rig.pushed), 1)
+        self.assertEqual(len(self.rig.writes()), 1)
+        self.rig = FakeRig(self.base / "log"); self.rig.drops = 99
+        with self.assertRaisesRegex(cs.Stop, "dropped"):
+            cs.run("f", rig=self.rig, base=self.base)
+        self.assertFalse(self.rig.pushed)
+        self.rig.drops = 0
+        cs.run("f", rig=self.rig, base=self.base)
+        self.assertEqual(len(self.rig.writes()), 1)
+
     def test_needs_the_typed_word(self):
         self.typed = "yes"
         self.go("Stopped")
@@ -193,6 +235,27 @@ class Pieces(unittest.TestCase):
             log = rig.log.read_text()
             self.assertIn("0x1234", out)
             self.assertNotIn("deadbeef", log); self.assertNotIn("0x1234", log)
+
+    def test_block_lines_become_a_counter_but_stay_in_the_log(self):
+        code = ("print('start')\nfor _ in range(40): print('/w/block-scratch.bin: 1 file pushed, 0 skipped.')\nprint('done')")
+        with tempfile.TemporaryDirectory() as temp:
+            rig = cs.Rig.__new__(cs.Rig); rig.log = Path(temp) / "log"; rig.installer = temp
+            with contextlib.redirect_stdout(io.StringIO()) as screen:
+                status, out = rig._run([sys.executable, "-c", code], True, False)
+            self.assertEqual(status, 0)
+            self.assertNotIn("block-scratch", screen.getvalue())
+            self.assertIn("block 40 ", screen.getvalue()); self.assertIn("\n    done", screen.getvalue())
+            self.assertEqual(rig.log.read_text().count("\n/w/block-scratch.bin: 1"), 40)
+
+    def test_adb_errors_are_a_drop_not_an_answer(self):
+        with tempfile.TemporaryDirectory() as temp:
+            rig = cs.Rig.__new__(cs.Rig); rig.log = Path(temp) / "log"
+            for text in ("error: device 'X' not found", "adb: error: failed to get feature set: closed", "error: closed", "error: timed out"):
+                rig.adb = lambda *a, t=text, **k: (1, t)
+                with self.assertRaises(cs.Dropped):
+                    rig.shell("X", "ls /sbin")
+            rig.adb = lambda *a, **k: (1, "ls: /x: No such file or directory")
+            self.assertIn("No such", rig.shell("X", "ls /x"))
 
     def test_report_hides_private_details(self):
         with tempfile.TemporaryDirectory() as temp:

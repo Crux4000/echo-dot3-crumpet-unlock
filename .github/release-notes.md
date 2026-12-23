@@ -1,4 +1,12 @@
-**Test version. It has not been run start to finish on a real Echo yet, and it can permanently brick one.** Only use an Echo you can afford to lose.
+**Early test version. It can permanently brick your Echo**, so only use one you can afford to lose.
+
+One `pvt` Echo has been through the whole setup with beta 1 and works in Home Assistant. No `mp-prq` Echo has done a full run yet.
+
+**New in beta 2**, mostly from the first tester's report (thanks @dzatoah). Tested against a simulated Echo, not a real one:
+- hassmic is copied over Wi-Fi when it can be, and starts again by itself if the connection drops
+- a block counter instead of dozens of identical lines while it writes
+- it tells you beforehand that the lights freezing is normal
+- USB 2.0 hub tip for Echos that don't show up over USB
 
 1. Get this repo: **Source code (zip)** below, and unzip it.
 2. Download `hassmic-crumpet.zip` below. Leave it zipped, in Downloads.

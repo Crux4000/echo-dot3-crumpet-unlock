@@ -53,6 +53,12 @@ These pads worked on two `mp-prq` units here, and other owners report the same o
 with a meter. **Go gently: the pads lift.** One on the second unit (TM45, the serial console, not needed for this) tore off
 completely. Tape the wires down before you move the board.
 
+### If USB won't show up: try a USB 2.0 hub
+
+The Echo tries to talk high-speed USB, and thin soldered wires can't always carry it. The signs are a device that never
+appears, keeps reconnecting, or drops partway through a copy. On one `pvt` unit, putting a **cheap USB 2.0 hub** between the
+PC and the Echo fixed it straight away. Keep the wires short too, and don't use a USB 3 hub for this test.
+
 ### Why data-only
 
 - The device boots normally on its own power, so you can enter download mode without fighting USB
