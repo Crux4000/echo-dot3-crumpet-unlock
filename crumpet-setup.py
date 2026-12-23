@@ -728,8 +728,8 @@ def main(argv=None):
     parser.add_argument("--status", action="store_true", help="show how far this Echo has got")
     args = parser.parse_args(argv)
     try:
-        if sys.version_info < (3, 9):
-            raise Stop("Python 3.9 or newer is needed.")
+        if sys.version_info < (3, 10):
+            raise Stop(f"Python 3.10 or newer is needed: echo-mt8167-installer doesn't start with older ones. This is {sys.version.split()[0]}.")
         if args.report:
             report(args.name)
         elif args.status:

@@ -5,7 +5,7 @@
 One guided command that turns an **Amazon Echo Dot 3rd Gen Refresh** (`crumpet`, model **C78MP8**) into a local Home
 Assistant voice satellite. It keeps Amazon's microphones and "Alexa" wake word, and replaces the Alexa part with yours.
 
-You need a soldering iron, a PC with Python 3.9+, and an Echo you're prepared to lose.
+You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared to lose.
 
 > [!WARNING]
 > **This can permanently brick your Echo.** It changes the early boot stages, and most of these have no rescue mode. You use

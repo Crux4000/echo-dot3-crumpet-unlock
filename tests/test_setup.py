@@ -226,6 +226,11 @@ class Pieces(unittest.TestCase):
                 cs.get_installer(bad, True, temp)
             self.assertFalse((temp / "evil").exists())
 
+    def test_old_python_stops_with_a_clear_message(self):
+        with contextlib.redirect_stdout(io.StringIO()) as screen, mock.patch.object(cs.sys, "version_info", (3, 9, 18)):
+            self.assertEqual(cs.main(["--status"]), 1)
+        self.assertIn("3.10 or newer", screen.getvalue())
+
     def test_secrets_stay_out_of_the_log(self):
         with tempfile.TemporaryDirectory() as temp:
             rig = cs.Rig.__new__(cs.Rig); rig.log = Path(temp) / "log"; rig.installer = temp; rig.python = sys.executable
