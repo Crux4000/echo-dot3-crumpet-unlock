@@ -1,0 +1,38 @@
+name: Test report
+description: You tried crumpet-setup.py, whether it worked or not
+title: "[test] "
+labels: ["test-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing. **If the install step failed, leave the Echo powered and don't run it again yet.** Say so below.
+
+        Run `python3 crumpet-setup.py --name <yours> --report`, read the file it makes, and attach only that file.
+        Never post the backup folder, your serial number, or the output of `fastboot getvar all`.
+  - type: dropdown
+    id: result
+    attributes:
+      label: How far did it get?
+      options: [It works in Home Assistant, "1 fastboot", "2 recovery", "3 backup", "4 plan", "5 install", "6 boot", "7 wifi", "8 hassmic", It never started]
+    validations:
+      required: true
+  - type: input
+    id: build
+    attributes:
+      label: Bootloader build it reported
+      placeholder: 6f7225e-20230407_002912
+  - type: dropdown
+    id: pc
+    attributes:
+      label: Your PC
+      options: [Linux, Windows, macOS]
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: What happened?
+      description: Include the STOP message if there was one. Did the speaker, microphone and lights work?
+    validations:
+      required: true

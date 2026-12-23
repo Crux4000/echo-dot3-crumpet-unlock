@@ -1,0 +1,12 @@
+# never commit device dumps, backups, or identity data
+*.bin
+backup-*/
+*-backup/
+device-report.md
+__pycache__/
+*.pyc
+
+# downloads and setup folders
+*.zip
+crumpet-setups/
+.venv/

@@ -1,0 +1,122 @@
+#!/system/bin/sh
+# echo-probe — read-only recon for a crumpet device report.
+#
+# Collects the board identifiers, IDME magic offset, early-boot stage hashes,
+# partition map and i2c chips needed to add/verify a board variant — and REDACTS
+# the device identity (DSN, serial, MAC) so the output is safe to paste publicly.
+#
+# READ-ONLY. It never writes to flash. Run it from a root/RAM-TWRP adb shell:
+#     adb push echo-probe /tmp/echo-probe
+#     adb shell sh /tmp/echo-probe
+# or pipe it straight in:
+#     adb shell sh < echo-probe
+#
+# Then paste the output into a device report, INSIDE a ``` code block, so the
+# [redacted] markers survive the renderer. Sanity-check it before posting.
+#
+# Part of echo-crumpet-unlock. MIT. No warranty. Reports welcome.
+
+set -u
+
+say() { printf '%s\n' "$*"; }
+hr()  { say "----------------------------------------------------------------"; }
+
+# --- redaction ------------------------------------------------------------
+# Applied to the WHOLE output as the last step. Catches:
+#   - MAC addresses            (xx:xx:xx:xx:xx:xx)
+#   - Amazon DSN/serial tokens (long UPPER+digit runs, e.g. G0xxxxxxxxxxxxxx)
+#   - IDME serial/mac/dsn fields by name
+# Belt and braces: specific fields are also blanked at the source below.
+redact() {
+  sed -E \
+    -e 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/[redacted-mac]/g' \
+    -e 's/\b[0-9A-Fa-f]{12}\b/[redacted-mac]/g' \
+    -e 's/\b[A-Z0-9]{14,20}\b/[redacted-id]/g' \
+    -e 's/((serial|dsn|mac|macsec|bt_mac|wifi_mac|unlock_code)[^:=]*[:=])[^ ]*/\1[redacted]/Ig'
+}
+
+main() {
+  say "=== echo-probe / crumpet device report ==="
+  say "date: $(date 2>/dev/null || true)"
+  hr
+
+  say "## board string"
+  if [ -r /proc/device-tree/compatible ]; then
+    tr '\0' ' ' < /proc/device-tree/compatible; echo
+  elif [ -r /proc/device-tree/model ]; then
+    tr '\0' ' ' < /proc/device-tree/model; echo
+  else
+    getprop ro.product.device 2>/dev/null || say "(no device tree, not booted into Android/TWRP?)"
+  fi
+  hr
+
+  say "## SoC / chip"
+  say "cpuinfo hardware line:"
+  grep -i -E 'hardware|mt8167|platform' /proc/cpuinfo 2>/dev/null | head -4 || true
+  hr
+
+  say "## by-name partitions"
+  BN=""
+  for d in /dev/block/by-name /dev/block/platform/*/by-name /dev/block/platform/*/*/by-name; do
+    [ -d "$d" ] && BN="$d" && break
+  done
+  if [ -n "$BN" ]; then
+    say "by-name dir: $BN"
+    ls -l "$BN" 2>/dev/null
+  else
+    say "(no by-name dir found)"
+  fi
+  hr
+
+  say "## early-boot stage hashes (SHA-256)"
+  say "# these are the safety gate: they tell us if your unit shares the"
+  say "# preloader/tee1/lk that the verified unlock path was validated on."
+  if [ -n "$BN" ]; then
+    for p in preloader preloader_a preloader_b tee1 tee2 lk lk2 lk_a lk_b; do
+      t="$BN/$p"
+      if [ -e "$t" ]; then
+        h="$(sha256sum "$t" 2>/dev/null | awk '{print $1}')"
+        [ -z "$h" ] && h="$(dd if="$t" 2>/dev/null | sha256sum 2>/dev/null | awk '{print $1}')"
+        say "$p: ${h:-[could not hash]}"
+      fi
+    done
+  else
+    say "(skipped — no by-name dir)"
+  fi
+  hr
+
+  say "## IDME identity container (magic scan — location only, values redacted)"
+  say "# we report WHERE the beefdeed magic sits, not what's in it."
+  if [ -n "$BN" ]; then
+    FOUND=0
+    for p in proinfo para nvram nvdata frp idme misc expdb; do
+      t="$BN/$p"
+      [ -e "$t" ] || continue
+      # scan first 2 MiB only; magic lives near the start
+      off="$(dd if="$t" bs=65536 count=32 2>/dev/null | od -An -tx1 -v 2>/dev/null \
+             | tr -d ' \n' | grep -ob 'beefdeed' | head -1 | cut -d: -f1)"
+      if [ -n "${off:-}" ]; then
+        # od byte index is 2 hex chars per byte
+        byteoff=$(( off / 2 ))
+        say "magic 'beefdeed' found in partition '$p' at ~byte offset $byteoff (0x$(printf '%x' $byteoff))"
+        FOUND=1
+      fi
+    done
+    [ "$FOUND" = 0 ] && say "(magic not found in the usual partitions — note which partitions exist above)"
+  else
+    say "(skipped — no by-name dir)"
+  fi
+  hr
+
+  say "## i2c-2 bound drivers (the speaker amp is the part that differs)"
+  ls -d /sys/bus/i2c/drivers/*/2-00* 2>/dev/null || say "(none bound / not available in this mode)"
+  hr
+
+  say "## getprop (identity-bearing props are redacted below)"
+  getprop 2>/dev/null | grep -i -E 'ro\.product|ro\.build\.(fingerprint|id|version)|ro\.boot' 2>/dev/null | head -30 || true
+  hr
+
+  say "=== end ==="
+}
+
+main 2>&1 | redact

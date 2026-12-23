@@ -1,0 +1,97 @@
+# Echo Dot 3 (crumpet) to Home Assistant voice satellite
+
+[![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/crux40000)
+
+One guided command that turns an **Amazon Echo Dot 3rd Gen Refresh** (`crumpet`, model **C78MP8**) into a local Home
+Assistant voice satellite. It keeps Amazon's microphones and "Alexa" wake word, and replaces the Alexa part with yours.
+
+You need a soldering iron, a PC with Python 3.9+, and an Echo you're prepared to lose.
+
+> [!WARNING]
+> **This can permanently brick your Echo.** It changes the early boot stages, and most of these have no rescue mode. You use
+> it at your own risk, with no warranty. Only do this to an Echo you own.
+
+> [!IMPORTANT]
+> **Status: not yet run start to finish on a real Echo.** The individual steps have worked on real units with earlier
+> tools. This version has only been tested against a simulated Echo and the installer's own test suite.
+
+## Testers wanted
+
+The best first tests are Echos that are easy to replace and already have the right bootloader. **Stop at step 5 if you're
+unsure**: nothing before you type `WRITE` changes the Echo's software, and a report from there is
+still useful. (Starting the recovery can cause small housekeeping writes to the data area, as a normal boot does.)
+
+Afterwards, good or bad:
+
+1. Run `python3 crumpet-setup.py --name <yours> --report`. It makes a log with your serial, Wi-Fi and addresses removed.
+2. Read it through, then attach it to a **Test report** issue.
+
+**If step 5 fails, leave the Echo powered and don't run it again.** Open the issue first.
+
+## How it works
+
+The unlock is **not in this repo**. You download [echo-mt8167-installer](https://github.com/Devily0204/echo-mt8167-installer)
+yourself, and `crumpet-setup.py` checks it's a version that has been looked at here, then drives it for you:
+
+| Step | What happens | Changes the Echo's software? |
+|---|---|---|
+| 1 fastboot | Finds the Echo and checks its bootloader | No |
+| 2 recovery | Starts a small recovery in memory | No |
+| 3 backup | Copies every partition to your PC and re-checks it | No |
+| 4 plan | Dry run of everything, checks both slots | No |
+| **5 install** | **Only after you type `WRITE`** | **Yes** |
+| 6 boot | Normal boot, now rooted | No |
+| 7 wifi | Joins your Wi-Fi | Settings only |
+| 8 hassmic | Installs the satellite and checks it's running | `/data` only |
+| 9 done | Tells you what to do in Home Assistant | No |
+
+If it stops, fix what it says and run the same command again. It picks up where it left off.
+
+## Do it, in order
+
+1. **Solder the USB cable.** Three wires: [docs/HARDWARE.md](docs/HARDWARE.md).
+2. **Get the two downloads** and leave both zips in your Downloads folder, still zipped:
+   - `echo-mt8167-installer.zip` **v1.0.3** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
+   - `hassmic-crumpet.zip` from [this repo's Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases).
+3. **Install `adb`.** Ubuntu/Debian: `sudo apt install adb python3-venv`. Windows: Android platform-tools, on your PATH, plus
+   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Windows is untested; Linux is the safer choice.
+4. **Run it.**
+   - Linux: `./setup.sh --name kitchen`
+   - Windows: double-click `Setup-Windows.bat`
+5. **Follow the prompts.** Use a different `--name` for each Echo.
+
+## If it says your bootloader is too old
+
+It needs build `6f7225e-20230407_002912`. A never-updated Echo can have an older one. On the one unit we had like that, setting
+it up in the Alexa app and letting it take **one** Amazon update moved it to the right build. An update can't be undone.
+
+That one update leaves the new bootloader in slot B and the old one in slot A. **Installer v1.0.3 can't handle that mix**, so
+the plan step stops there with nothing written. Don't use `--no-button-fastboot` to force it: an owner who did, and stopped
+before root, was left with no way back in.
+
+## Block it at the router
+
+Block the Echo's MAC address from the internet, not from your own network. The setup shows you the address. Otherwise an
+Amazon update could undo the work.
+
+## Undo
+
+- **Back to Alexa:** delete `/data/local/hassmic/hassmic.conf` over `adb shell` and restart.
+- **Back to stock:** the backup in `~/crumpet-setups/<name>/` has everything, but this repo has no restore command.
+
+That folder is **private**: it holds your Echo's serial, codes and Wi-Fi details. Never post it.
+
+## What's here
+
+| Path | What |
+|---|---|
+| `crumpet-setup.py` | The guided setup |
+| `hooks/boot_hook.py` | Adds our boot scripts while the installer builds its boot image, without changing its files |
+| `postroot/` | The boot scripts, the hassmic port and the diagnostic tools |
+| `docs/HARDWARE.md`, `DEVICES.md` | Soldering guide and board variants |
+| `tools/echo-probe` | Read-only device report with your identity removed |
+| `tests/` | `python3 -m unittest discover -s tests` |
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). Credits, and what this repo does and doesn't contain, are in [THIRD-PARTY.md](THIRD-PARTY.md).

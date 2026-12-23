@@ -1,0 +1,673 @@
+#!/usr/bin/env python3
+"""Echo Dot 3 (crumpet, C78MP8) to Home Assistant voice satellite, one guided command.
+
+    python3 crumpet-setup.py            set up an Echo; run it again to carry on after a stop
+    python3 crumpet-setup.py --name kitchen
+    python3 crumpet-setup.py --status
+    python3 crumpet-setup.py --report   make a log with your private details removed, for a bug report
+
+The unlock itself is NOT in this repo. You download echo-mt8167-installer yourself; this checks it is a version
+that has been looked at here, then drives it: bootloader check, full backup, dry run, install. After that it does
+Wi-Fi and the Home Assistant satellite. Progress, logs and the backup go in ~/crumpet-setups/<name>/ : keep that
+folder private. MIT licence, no warranty. This can permanently brick your Echo.
+"""
+from __future__ import annotations
+
+import argparse
+import getpass
+import hashlib
+import json
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import venv
+import zipfile
+from datetime import datetime
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+ADDONS = ROOT / "postroot" / "root-adb-addons"
+HOOK = ROOT / "hooks" / "boot_hook.py"
+INSTALLER_PAGE = "https://github.com/Devily0204/echo-mt8167-installer/releases"
+# Release zips read and dry-tested against this repo. mixed_lk: accepts the good bootloader in lk_b when lk_a is older.
+INSTALLERS = {
+    "b2db66150f107bfcbbd8d3f60871a516fb8a10c233f959eeb6a2b59cd798d39b": {"version": "v1.0.3", "mixed_lk": False},
+}
+GOOD_LK = "6f7225e-20230407_002912"
+GOOD_LK_BODY = (233532, "088639251451affc04b21b8491fe46b0e315c307d1fb4f14033aeee812be5b41")
+RECOVERY = "0123456789ABCDEF"                 # the RAM recovery's fixed ADB serial
+MUST_HAVE = {"brhgptpl_0", "lk_a", "lk_b", "tee1", "boot_a", "boot_b", "idme_nand", "misc"}
+H = "/data/local/hassmic"
+S = H + "/sys"
+BB = "/sbin/root-adb/busybox"
+WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
+STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
+UDEV = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", ATTR{idProduct}=="0c01", MODE="0666"'
+
+
+class Stop(Exception):
+    """A clean stop with a message for the person."""
+
+
+def say(text=""):
+    print(text, flush=True)
+
+
+def ask(text):
+    return input(text).strip()
+
+
+def confirm(text, word="yes"):
+    if ask(f"{text}\nType {word} to go on, anything else stops: ").lower() != word.lower():
+        raise Stop("Stopped. Run the same command again to carry on from here.")
+
+
+def sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def stamp():
+    return f"{datetime.now():%Y%m%d-%H%M%S-%f}"
+
+
+# ---------------------------------------------------------------- talking to the tools and the Echo
+
+class Rig:
+    """Everything that touches the outside world, so the tests can replace it."""
+
+    def __init__(self, log):
+        self.log = log
+        self.adb_path = shutil.which("adb")
+        if not self.adb_path:
+            raise Stop("adb isn't installed. Get Android platform-tools (Ubuntu: sudo apt install adb) and make sure "
+                       "'adb' runs in this window.")
+        self.python = None
+        self.installer = None
+
+    def note(self, text):
+        with open(self.log, "a", encoding="utf-8") as stream:
+            stream.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
+
+    def prepare_python(self):
+        """A private Python environment for the installer's two libraries."""
+        place = Path.home() / "crumpet-setups" / ".venv"
+        self.python = str(place / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
+        check = [self.python, "-c", "import usb.core, keystone"]
+        if Path(self.python).is_file() and subprocess.run(check, capture_output=True).returncode == 0:
+            return
+        say("Setting up Python libraries (pyusb, keystone-engine), once only...")
+        try:
+            venv.EnvBuilder(with_pip=True, clear=True).create(place)
+        except (subprocess.CalledProcessError, SystemExit):
+            raise Stop("Couldn't make a Python environment. On Ubuntu/Debian: sudo apt install python3-venv")
+        done = subprocess.run([self.python, "-m", "pip", "install", "--quiet", "pyusb", "keystone-engine"],
+                              capture_output=True, text=True)
+        if done.returncode or subprocess.run(check, capture_output=True).returncode:
+            raise Stop("Couldn't install pyusb and keystone-engine:\n" + done.stderr[-800:])
+
+    def _run(self, cmd, show, private):
+        self.note("RUN " + " ".join(cmd))
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
+                                cwd=self.installer)
+        lines = []
+        for line in proc.stdout:
+            lines.append(line)
+            if show:
+                print("    " + line.rstrip(), flush=True)
+        proc.stdout.close()
+        code = proc.wait()
+        self.note(("[output has serials or codes: not logged] " if private else "".join(lines)) + f"(exit {code})")
+        return code, "".join(lines)
+
+    def tool(self, name, *args, show=False, private=False):
+        """Run one of the installer's own tools; return (exit code, output)."""
+        return self._run([self.python, "-u", str(self.installer / "tools" / name), *map(str, args)], show, private)
+
+    def root_tool(self, *args, show=False):
+        """The installer's root-ADB tool, with this repo's boot scripts added to what it builds."""
+        return self._run([self.python, "-u", str(HOOK), str(self.installer), str(ADDONS), *map(str, args)], show, False)
+
+    def adb(self, *args, timeout=120):
+        proc = subprocess.run([self.adb_path, *args], capture_output=True, text=True, errors="replace", timeout=timeout)
+        return proc.returncode, (proc.stdout + proc.stderr).replace("\r", "").strip()
+
+    def shell(self, dev, command):
+        code, out = self.adb("-s", dev, "shell", command)
+        shown = re.sub(r"( psk ).*", r"\1<hidden>", command)[:300]    # never log Wi-Fi keys
+        self.note(f"[{dev}] {shown} -> {code} {out[:600]}")
+        return out
+
+    def push(self, dev, local, remote):
+        code, out = self.adb("-s", dev, "push", str(local), remote, timeout=300)
+        if code:
+            raise Stop(f"Copying {Path(local).name} to the Echo failed: {out}")
+
+    def devices(self):
+        return re.findall(r"^(\S+)\s+(recovery|device|offline|unauthorized)\b", self.adb("devices")[1], re.M)
+
+    def sleep(self, seconds):
+        time.sleep(seconds)
+
+
+# ---------------------------------------------------------------- small helpers
+
+def load_state(folder):
+    path = folder / "state.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {"done": []}
+
+
+def save_state(folder, state):
+    temp = folder / "state.json.new"
+    temp.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    os.replace(temp, folder / "state.json")
+
+
+def newest(pattern):
+    found = {p.resolve() for d in (ROOT, Path.cwd(), Path.home() / "Downloads") if d.is_dir() for p in d.glob(pattern)}
+    return max(found, key=lambda p: p.stat().st_mtime) if found else None
+
+
+def safe_extract(archive, folder):
+    base = folder.resolve()
+    for name in archive.namelist():
+        if base not in (base / name).resolve().parents and (base / name).resolve() != base:
+            raise Stop(f"That zip has an unsafe path in it ({name}).")
+    archive.extractall(folder)
+
+
+def get_installer(zip_path, allow_untested, base):
+    """Check the user's download against the known list and unpack it. Returns (folder, details)."""
+    zip_path = Path(zip_path).expanduser() if zip_path else newest("echo-mt8167-installer*.zip")
+    if not zip_path or not zip_path.is_file():
+        raise Stop(f"Download echo-mt8167-installer.zip from\n  {INSTALLER_PAGE}\nand leave it in Downloads (don't unzip it). "
+                   f"Tested here: {', '.join(i['version'] for i in INSTALLERS.values())}.\n"
+                   "It's a separate project with its own terms: read its page before you use it.")
+    digest = sha256(zip_path)
+    details = INSTALLERS.get(digest)
+    if details is None:
+        if not allow_untested:
+            raise Stop(f"{zip_path} isn't a version that has been checked with this tool, so it won't be run.\nSHA-256 {digest}\n"
+                       f"Checked: {', '.join(i['version'] for i in INSTALLERS.values())}. "
+                       "--allow-untested-installer goes ahead anyway, at your own risk.")
+        details = {"version": f"untested ({digest[:12]})", "mixed_lk": None}
+    folder = base / "installers" / digest[:16]
+    if not (folder / "unpacked.ok").is_file():
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        with zipfile.ZipFile(zip_path) as archive:
+            safe_extract(archive, folder)
+        (folder / "unpacked.ok").write_text(digest)
+    if not (folder / "tools" / "patch_fireos_root_adb.py").is_file():
+        raise Stop(f"{zip_path} isn't the echo-mt8167-installer release zip. Get the zip from the Releases page, not 'Source code'.")
+    return folder, details
+
+
+def unpack_hassmic(zip_path, folder):
+    """Unpack and checksum the build; return [(local file, name on the Echo)]."""
+    with zipfile.ZipFile(zip_path) as archive:
+        safe_extract(archive, folder)
+    pkg = folder / "hassmic-crumpet" if (folder / "hassmic-crumpet" / "hassmic").is_file() else folder
+    if not (pkg / "SHA256SUMS").is_file():
+        raise Stop(f"{zip_path} isn't a hassmic-crumpet build (no SHA256SUMS).")
+    for line in (pkg / "SHA256SUMS").read_text().splitlines():
+        want, name = line.split(None, 1)
+        if sha256(pkg / name.strip().lstrip("*")) != want:
+            raise Stop(f"{name.strip()} in {zip_path} is damaged. Download the build again.")
+    # crumpet's /system is a read-only squashfs, so nothing that installs into /system goes across
+    skip = {"SHA256SUMS", "BUILD-INFO", "CRUMPET-INSTALL.txt", "hassmic.rc", "sepolicy.rules"}
+    skip_system = {"boot.sh", "sysinstall.sh", "sepolicy-hassmic.rules"}
+    files = [p for p in pkg.iterdir() if p.is_file() and p.name not in skip]
+    files += [p for p in (pkg / "wakealign").iterdir() if p.is_file()]
+    files += [p for p in (pkg / "system").iterdir() if p.is_file() and p.name not in skip_system]
+    return [(p, p.name) for p in sorted(files)]
+
+
+def good_lk(path):
+    data = path.read_bytes()
+    size, want = GOOD_LK_BODY
+    return (len(data) > 512 + size and struct.unpack_from("<2I", data) == (0x58881688, size)
+            and hashlib.sha256(data[512:512 + size]).hexdigest() == want)
+
+
+def check_backup(folder):
+    """Re-read every backup file against its recorded hash. Returns {partition: file}."""
+    path = folder / "manifest.json"
+    if not path.is_file():
+        raise Stop(f"No backup manifest in {folder}.")
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    parts = {p["name"]: p for p in manifest.get("partitions", [])}
+    if manifest.get("state") != "complete" or not MUST_HAVE <= set(parts):
+        raise Stop(f"The backup in {folder} isn't complete.")
+    for part in parts.values():
+        item = folder / part["file"]
+        if not item.is_file() or item.stat().st_size != part["size"] or sha256(item) != part["sha256"]:
+            raise Stop(f"Backup file {item} is missing or damaged. Don't go on without a good backup.")
+    return {name: folder / p["file"] for name, p in parts.items()}
+
+
+def in_recovery(rig):
+    return (RECOVERY, "recovery") in rig.devices()
+
+
+def idme_hash(rig):
+    index = re.search(r'^mtd(\d+):.*"idme_nand"', rig.shell(RECOVERY, "cat /proc/mtd"), re.M)
+    if not index:
+        raise Stop("Can't find the Echo's identity partition. Is the recovery running?")
+    return rig.shell(RECOVERY, f"sha256sum /dev/mtd/mtd{index.group(1)}").split()[0]
+
+
+def need_same_echo(rig, state):
+    if not in_recovery(rig):
+        raise Stop("The recovery isn't running any more. Run the same command again: it will start it first.")
+    if idme_hash(rig) != state["idme_sha256"]:
+        raise Stop("This isn't the Echo that was backed up under this name. Nothing was written. "
+                   "Use a different --name for each Echo.")
+
+
+def usb_root(rig, state, wait=0):
+    """Serial of the one normally booted, rooted crumpet on USB, or None."""
+    while True:
+        usb = [s for s, mode in rig.devices() if mode == "device" and ":" not in s]
+        if state.get("serial"):
+            usb = [s for s in usb if s == state["serial"]]
+        if len(usb) > 1:
+            raise Stop("More than one Android device is on USB. Unplug the others and run this again.")
+        if usb and "uid=0" in rig.shell(usb[0], "id"):
+            if rig.shell(usb[0], "getprop ro.product.device") != "crumpet":
+                raise Stop("The device on USB isn't a crumpet. Nothing was changed.")
+            return usb[0]
+        if wait <= 0:
+            return None
+        wait -= 5
+        rig.sleep(5)
+
+
+def need_usb(rig, state):
+    dev = usb_root(rig, state, wait=30)
+    if not dev:
+        raise Stop("The Echo isn't answering as root over USB. Power it up normally, wait 3 minutes, run this again.")
+    return dev
+
+
+def adb_key(rig):
+    key = Path.home() / ".android" / "adbkey"
+    if not key.is_file():
+        key.parent.mkdir(exist_ok=True)
+        if rig.adb("keygen", str(key))[0]:
+            raise Stop("Couldn't make an ADB key.")
+    public = Path(str(key) + ".pub")
+    if not public.is_file():
+        code, out = rig.adb("pubkey", str(key))
+        if code or not out:
+            raise Stop(f"{public} is missing and couldn't be rebuilt from {key}.")
+        public.write_text(out + "\n")
+    return public
+
+
+# ---------------------------------------------------------------- steps
+
+def preflight(rig, folder):
+    if newest("hassmic-crumpet*.zip") is None:
+        raise Stop("No hassmic-crumpet.zip found next to this script or in Downloads. See 'Get the two downloads' in the README.")
+    if shutil.disk_usage(folder).free < 2 * 1024 ** 3:
+        raise Stop(f"Less than 2 GB free where {folder} is. The backup needs the room.")
+    rig.prepare_python()
+    rig.key = adb_key(rig)
+    if rig.tool("patch_fireos_root_adb.py", "--check-assets", "--adb-public-key", rig.key)[0]:
+        raise Stop(f"The installer's own file check failed. Download it again. Details: {rig.log}")
+    # Signed Amazon files: fetched by the installer from Amazon to this PC, never part of this repo
+    cache = rig.installer / "donor-cache"
+    for extra in ((), ("--kernel-only",)):
+        if rig.tool("donor_ota.py", "--check", cache, *extra)[0]:
+            say("The installer is fetching the Amazon files it needs, from Amazon (once only)...")
+            if rig.tool("donor_ota.py", "--download", "--out", cache, *extra, show=True)[0]:
+                raise Stop("That download failed. Check this PC's internet and run this again.")
+    bundle = rig.installer / "crumpet-setup-recovery.bin"
+    if not (bundle.is_file() and bundle.with_suffix(".json").is_file()):
+        say("Building the recovery image (it only ever runs from the Echo's memory)...")
+        if rig.tool("build_echo_fastboot.py", "--kernel", cache / "zImage-dtb", "--ramdisk",
+                    rig.installer / "assets/recovery/crumpet-initramfs.cpio.gz", "--slot", "b", "--board", "crumpet",
+                    "--lk-loader", "--output", bundle)[0] or rig.tool("device_data.py", "--bundle", bundle)[0]:
+            bundle.unlink(missing_ok=True)
+            raise Stop(f"The installer couldn't build its recovery image. Details: {rig.log}")
+    rig.bundle = bundle
+
+
+def step_fastboot(rig, folder, state):
+    say("""
+Put the Echo into Fastboot (wiring: docs/HARDWARE.md):
+  1. USB data cable in, mains unplugged.
+  2. Hold the action button (the dot).
+  3. Plug mains in, keep holding about 10 seconds, let go.""")
+    info = None
+    while info is None:
+        ask("Press Enter once you've let go of the button: ")
+        for _ in range(5):
+            code, out = rig.tool("run_echo_fastboot.py", "--getvar-all", private=True)
+            if code == 0:
+                info = json.loads(out[out.index("{"):])
+                break
+            if re.search(r"Access denied|insufficient permissions|Errno 13|NotImplementedError|not supported", out, re.I):
+                if os.name == "nt":
+                    raise Stop("The Echo is there, but Windows has no driver for it. Use Zadig to give 0BB4:0C01 the WinUSB "
+                               "driver, then run this again.")
+                raise Stop("The Echo is there, but this user may not open it. Run this once, replug, then try again:\n"
+                           f"  echo '{UDEV}' | sudo tee /etc/udev/rules.d/61-crumpet.rules && sudo udevadm control --reload")
+            rig.sleep(2)
+        else:
+            say("Not seen yet (USB 0bb4:0c01). Check the wires and try the button again. Ctrl+C stops.")
+    if info.get("board") != "crumpet":
+        raise Stop(f"This is a {info.get('board')}, not a crumpet. Nothing was changed.")
+    build = info["fastboot"].get("lk_build_desc")
+    if build != GOOD_LK:
+        raise Stop(f"""This Echo's bootloader is {build}. This method needs {GOOD_LK}.
+Nothing was changed. What worked on the one unit we had like this was a single Amazon update:
+  1. Power it up normally and set it up in the Alexa app.
+  2. Leave it plugged in until it has updated and restarted.
+  3. Block its internet access at your router straight away.
+  4. Run this same command again.
+An update can't be undone.""")
+    say(f"Bootloader {build}: supported.")
+
+
+def step_recovery(rig, folder, state):
+    say("Starting the recovery in memory (nothing is written; a power cycle undoes it)...")
+    if rig.tool("run_echo_fastboot.py", "--bundle", rig.bundle, "--adb", rig.adb_path, "--execute", private=True)[0]:
+        state["done"] = []
+        save_state(folder, state)
+        raise Stop("The recovery didn't start. Nothing was written. Unplug mains, then run this again.")
+
+
+def step_backup(rig, folder, state):
+    target = folder / f"backup-{stamp()}"
+    say(f"Backing up every partition to {target}. Don't unplug anything.")
+    if rig.tool("backup_device.py", "--adb", rig.adb_path, "--serial", RECOVERY, "--output", target, show=True)[0]:
+        raise Stop("The backup failed. Nothing was written to the Echo. Run this again to retry.")
+    check_backup(target)
+    state["backup"] = str(target)
+    state["idme_sha256"] = idme_hash(rig)
+    say("Backup complete, and every file re-checked. Copy that folder somewhere else as well.")
+
+
+def step_plan(rig, folder, state):
+    need_same_echo(rig, state)
+    files = check_backup(Path(state["backup"]))
+    good = [slot for slot in ("lk_a", "lk_b") if good_lk(files[slot])]
+    say("Supported bootloader found in: " + (", ".join(good) or "neither slot"))
+    if not good:
+        raise Stop("Neither slot holds the supported bootloader, so this can't go on. Nothing was written.")
+    if "lk_a" not in good and rig.details["mixed_lk"] is False:
+        raise Stop(f"""One Amazon update leaves the good bootloader in lk_b only, and installer {rig.details['version']} only looks in lk_a.
+Nothing was written. Don't use --no-button-fastboot to get past this: it can leave you with no way back in.
+Their next release is expected to handle it. Your backup is kept; until then the Echo still works as normal.""")
+    common = ["--adb", rig.adb_path, "--serial", RECOVERY]
+    cache = rig.installer / "donor-cache"
+    if rig.tool("install_bootchain.py", *common, "--work", folder / f"plan-bootchain-{stamp()}", "--donor-dir", cache,
+                "--ensure", "--dummy-meid")[0]:
+        raise Stop(f"The boot chain dry run failed. Nothing was written. Details: {rig.log}")
+    code, out = rig.root_tool(*common, "--inspect-json")
+    try:
+        if code:
+            raise ValueError
+        info = json.loads(out[out.index("{"):])
+    except ValueError:
+        raise Stop(f"No slot has a supported Fire OS version. Nothing was written. Details: {rig.log}")
+    work = folder / f"plan-root-{stamp()}"
+    if (rig.root_tool(*common, "--work", work, "--adb-public-key", rig.key, "--donor-dir", cache, "--slot",
+                      info["target_slot"], "--expect-active-slot", info["active_slot"])[0]
+            or "plan-ready" not in (work / "events.jsonl").read_text()):
+        raise Stop(f"The root dry run failed. Nothing was written. Details: {rig.log}")
+    state["target"], state["active"] = info["target_slot"], info["active_slot"]
+    say(f"Dry run OK. Active slot {info['active_slot'].upper()}, will patch slot {info['target_slot'].upper()} "
+        f"({info.get('fingerprint')}).\n{info.get('reason', '')}")
+
+
+def step_install(rig, folder, state):
+    need_same_echo(rig, state)
+    check_backup(Path(state["backup"]))
+    say(f"""
+This is the step that writes to flash: the boot chain, and boot_{state['target']}.
+  - It can brick the Echo for good, especially if power is lost. Most of these have no rescue mode.
+  - Backup: {state['backup']}
+  - The installer undoes itself if a write fails. If it says ROLLBACK INCOMPLETE, keep the Echo powered.""")
+    confirm("Mains and USB both solid?", "WRITE")
+    work = folder / f"install-{stamp()}"
+    state["install_started"] = str(work)
+    save_state(folder, state)
+    code, _ = rig.root_tool("--adb", rig.adb_path, "--serial", RECOVERY, "--work", work, "--adb-public-key", rig.key,
+                            "--donor-dir", rig.installer / "donor-cache", "--slot", state["target"], "--expect-active-slot",
+                            state["active"], "--expect-target-slot", state["target"], "--execute", "--yes", show=True)
+    events = (work / "events.jsonl").read_text() if (work / "events.jsonl").is_file() else ""
+    if code or "root-adb-complete" not in events:
+        raise Stop(f"The install did NOT finish. Leave the Echo powered and don't re-run yet.\nLogs: {work} and {rig.log}")
+    say("Installed, and every write read back OK.")
+
+
+def step_boot(rig, folder, state):
+    say("""
+  1. If this Echo has ever been on your Wi-Fi, block its internet at the router NOW.
+  2. Unplug mains, plug it back in, no button. Leave USB in.""")
+    ask("Press Enter once it's powered up: ")
+    say("Waiting for it to boot (up to 5 minutes)...")
+    serial = usb_root(rig, state, wait=300)
+    if not serial:
+        raise Stop("No root over USB yet. Give it a few minutes, then run this again.")
+    state["serial"] = serial
+    say(f"Rooted and booted, slot {rig.shell(serial, 'getprop ro.boot.slot_suffix')}.")
+
+
+def wifi_ip(rig, dev):
+    out = rig.shell(dev, "ifconfig wlan0") + rig.shell(dev, WPA + " status")
+    found = re.search(r"(?:inet addr:|ip_address=)(\d+\.\d+\.\d+\.\d+)", out)
+    return found.group(1) if found else None
+
+
+def step_wifi(rig, folder, state):
+    dev = need_usb(rig, state)
+    mac = rig.shell(dev, "cat /sys/class/net/wlan0/address").upper()
+    say(f"\nThe Echo's Wi-Fi address (MAC): {mac}\nAt your router: block that MAC from the INTERNET (not from your own network), and "
+        "reserve it an IP.\nWithout the block, an Amazon update could undo all of this.")
+    confirm("Is the block in place?")
+    ip = wifi_ip(rig, dev)
+    if ip and ask(f"It's already on Wi-Fi at {ip}. Keep that? [Y/n] ").lower() in ("", "y", "yes"):
+        state["ip"] = ip
+        return
+    if "PONG" not in rig.shell(dev, WPA + " ping"):
+        raise Stop("The Echo's Wi-Fi service isn't answering. Wait a minute and run this again.")
+    ssid = ask("Wi-Fi name (2.4 GHz only, exactly as it appears): ")
+    password = getpass.getpass("Wi-Fi password (hidden): ")
+    if not ssid or not 8 <= len(password) <= 63:
+        raise Stop("The name can't be empty and a WPA password is 8 to 63 characters. Nothing was changed.")
+    # Only the derived key goes to the Echo, as hex, so there is nothing to escape
+    psk = hashlib.pbkdf2_hmac("sha1", password.encode(), ssid.encode(), 4096, 32).hex()
+    net = re.findall(r"^\d+$", rig.shell(dev, WPA + " add_network"), re.M)
+    if not net:
+        raise Stop("The Echo wouldn't add a network. Nothing was saved.")
+    for item in (f"ssid {ssid.encode().hex()}", f"psk {psk}", "key_mgmt WPA-PSK", "scan_ssid 1", "priority 10"):
+        if "OK" not in rig.shell(dev, f"{WPA} set_network {net[-1]} {item}"):
+            rig.shell(dev, f"{WPA} remove_network {net[-1]}")
+            raise Stop(f"The Echo refused the Wi-Fi setting '{item.split()[0]}'. Nothing was saved.")
+    for command in (f"enable_network {net[-1]}", "save_config", "reassociate"):
+        if "OK" not in rig.shell(dev, f"{WPA} {command}"):
+            raise Stop(f"Wi-Fi step '{command.split()[0]}' failed. Run this again.")
+    for _ in range(30):
+        rig.sleep(3)
+        ip = wifi_ip(rig, dev)
+        if ip:
+            break
+    if not ip:
+        raise Stop("No IP address after 90 seconds. Check the name, the password and that it's 2.4 GHz, then run this again.")
+    state["ip"] = ip
+    say(f"On Wi-Fi at {ip}.")
+
+
+def step_hassmic(rig, folder, state):
+    dev = need_usb(rig, state)
+    if "No such" in rig.shell(dev, "ls /sbin/root-adb/hassmic.sh 2>&1"):
+        raise Stop("This Echo's boot image has no hassmic launcher, so hassmic would never start.")
+    source = newest("hassmic-crumpet*.zip")
+    if source is None:
+        raise Stop("hassmic-crumpet.zip has gone. Put it back in Downloads and run this again.")
+    with tempfile.TemporaryDirectory() as temp:
+        temp = Path(temp)
+        files = unpack_hassmic(source, temp / "pkg")
+        boot, conf = temp / "boot.sh", temp / "hassmic.conf"
+        boot.write_bytes(b"#!/system/bin/sh\n# hassmic is started from the boot image; main.sh calls back through this\n"
+                         b'exec /sbin/root-adb/busybox sh /sbin/root-adb/hassmic.sh "$@"\n')
+        conf.write_bytes(b"# Delete this file and reboot = stock Fire OS with Alexa.\n"
+                         b"# ADB_WIFI=1: leave ADB over Wi-Fi open (your own network only, key required).\nADB_WIFI=1\n")
+        say(f"Copying hassmic ({source.name}, {len(files) + 1} files)...")
+        rig.shell(dev, "for p in $(pidof hassmic); do kill $p; done")
+        rig.shell(dev, f"rm -rf {S}.new; mkdir -p {S}.new")
+        for local, name in files + [(boot, "boot.sh")]:
+            rig.push(dev, local, f"{S}.new/{name}")
+        rig.shell(dev, f"grep -q ^LED_CUSTOM=0 {S}.new/device.conf || echo LED_CUSTOM=0 >> {S}.new/device.conf")
+        # Fire OS's own chmod ignores "chmod 755 ." without saying so; busybox's works
+        rig.shell(dev, f"cd {S}.new && chown -R 0:0 . && chmod 0644 * && chmod 0755 hassmic runas plugrun otatool "
+                       f"mixcap mixplay pryon_test *.sh && {BB} chmod 755 {S}.new")
+        rig.shell(dev, f"rm -rf {S}.old; [ -d {S} ] && mv {S} {S}.old; mv {S}.new {S} && rm -rf {S}.old")
+        if rig.shell(dev, f"{BB} stat -c %A {S}; {BB} find {S} -perm -o+w -o -perm -g+w").splitlines() != ["drwxr-xr-x"]:
+            raise Stop("hassmic's files have the wrong permissions, so the launcher would refuse them. It isn't switched on.")
+        if "No such" in rig.shell(dev, f"ls {S}/main.sh {S}/hassmic {S}/device.conf {S}/lockdown.sh 2>&1"):
+            raise Stop("Some hassmic files didn't arrive. It isn't switched on.")
+        groups = rig.shell(dev, f"grep ^DAEMON_GROUPS= {S}/device.conf").partition("=")[2]
+        if "uid=5100" not in rig.shell(dev, f"{S}/runas puffin {groups} id"):
+            raise Stop("hassmic's user check failed. It isn't switched on.")
+        rig.push(dev, conf, f"{H}/hassmic.conf")          # this file is the on switch, so it goes last
+        rig.shell(dev, f"chown 0:0 {H} {H}/hassmic.conf; {BB} chmod 755 {H}; {BB} chmod 644 {H}/hassmic.conf")
+    say("Restarting the Echo and waiting for hassmic (up to 8 minutes)...")
+    rig.adb("-s", dev, "reboot")
+    rig.sleep(30)
+    dev = usb_root(rig, state, wait=240)
+    if not dev:
+        raise Stop("It hasn't come back over USB. Give it a few minutes and run this again.")
+    for _ in range(48):
+        # 0x65C5 = port 26053, state 0A = listening
+        if ":65C5" in rig.shell(dev, "grep -E ':65C5 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"):
+            state["ip"] = wifi_ip(rig, dev) or state.get("ip")
+            say("hassmic is running.")
+            return
+        rig.sleep(5)
+    say(rig.shell(dev, f"tail -30 {H}/boot.log; logcat -d -s rootadb-hassmic | tail -10"))
+    raise Stop("hassmic didn't start. Its log is above.")
+
+
+def step_done(rig, folder, state):
+    say(f"""
+Finished. In Home Assistant:
+  1. Settings > Devices & services > Add integration > ESPHome, host {state.get('ip')}, port 26053.
+     Close the Voice Satellite wizard if it pops up.
+  2. On the Echo's device page set Wake word to Alexa. It starts on "no wake word" and won't answer until you do.
+  3. Leave Assistant on "preferred", and pick its room.
+  4. Say "Alexa, what time is it?"
+Then the USB cable can come out. Copy {state.get('backup')} somewhere safe, and never share it.""")
+
+
+def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        raise Stop("--name can only use letters, numbers, - and _")
+    base = base or Path.home() / "crumpet-setups"
+    folder = base / name
+    folder.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        os.chmod(base, 0o700)
+    state = load_state(folder)
+    rig = rig or Rig(folder / "setup.log")
+    if "install" not in state["done"]:
+        if state.get("install_started"):
+            raise Stop("An earlier install was started and didn't report success. Don't write again blindly.\n"
+                       f"Read events.jsonl in {state['install_started']} first. Only if it shows the rollback finished, or that "
+                       f"nothing was written, delete the install_started line from {folder / 'state.json'} and run this again.")
+        rig.installer, rig.details = get_installer(installer_zip, allow_untested, base)
+        say(f"Using echo-mt8167-installer {rig.details['version']}.")
+        preflight(rig, folder)
+        # The recovery lives in memory only. If it's gone the Echo may have booted, and changed: start over, new backup too.
+        if in_recovery(rig):
+            state["done"] = sorted({*state["done"], "fastboot", "recovery"} - {"plan"}, key=STEPS.index)
+        else:
+            state["done"] = []
+    for number, step in enumerate(STEPS, 1):
+        if step in state["done"] and step != "done":
+            say(f"[{number}/{len(STEPS)}] {step}: already done")
+            continue
+        say(f"\n[{number}/{len(STEPS)}] {step}")
+        globals()["step_" + step](rig, folder, state)
+        state["done"] = [s for s in STEPS if s in {*state["done"], step}]
+        if step == "install":
+            state.pop("install_started", None)
+        save_state(folder, state)
+
+
+def redact(text, state):
+    """Take out what identifies this Echo, this PC's user or their network."""
+    for value, label in ((state.get("serial"), "serial"), (state.get("idme_sha256"), "echo-id"), (str(Path.home()), "home")):
+        if value:
+            text = text.replace(value, f"[{label}]")
+    for pattern, label in (
+            (r"(?<=set_network )(\d+ ssid ).*", r"\1[wifi name]"),
+            (r"(?m)^(\s*(?:ssid|bssid|id_str|address|p2p_device_address)=).*", r"\1[hidden]"),
+            (r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "[mac]"),
+            (r"\b(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{0,4}\b", "[ipv6]"),
+            (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[ip]"),
+            (r"(?i)\b(serial(?:no)?|dsn|meid|unlock_code|otu_code|mac_addr)(\W{1,4})[\w-]{6,}", r"\1\2[hidden]"),
+            (r"\bG[0-9A-Z]{13,19}\b", "[serial]")):
+        text = re.sub(pattern, label, text)
+    return text
+
+
+def report(name, base=None):
+    folder = (base or Path.home() / "crumpet-setups") / name
+    log = folder / "setup.log"
+    if not log.is_file():
+        raise Stop(f"Nothing to report: there's no log for '{name}'.")
+    state = load_state(folder)
+    if log.stat().st_size > 5_000_000:
+        raise Stop(f"{log} is unusually big. Send a short part of it by hand instead.")
+    head = (f"crumpet-setup report\nsystem: {sys.platform}, Python {sys.version.split()[0]}\n"
+            f"steps done: {', '.join(state['done']) or 'none'}\nslots: active {state.get('active')}, target {state.get('target')}\n"
+            f"install left unfinished: {'yes' if state.get('install_started') else 'no'}\n\n")
+    out = folder / "report-safe-to-share.txt"
+    out.write_text(head + redact(log.read_text(encoding="utf-8", errors="replace"), state), encoding="utf-8")
+    say(f"Wrote {out}\nRead it through before you post it: look for your Wi-Fi name, serial number or real name.\n"
+        "Post only that file. Never post the backup or the rest of that folder.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--name", default="echo", help="your name for this Echo; use a new one for each (default: echo)")
+    parser.add_argument("--installer", help="path to echo-mt8167-installer.zip (default: newest in Downloads)")
+    parser.add_argument("--allow-untested-installer", action="store_true")
+    parser.add_argument("--report", action="store_true", help="write a log that's safe to share")
+    parser.add_argument("--status", action="store_true", help="show how far this Echo has got")
+    args = parser.parse_args(argv)
+    try:
+        if sys.version_info < (3, 9):
+            raise Stop("Python 3.9 or newer is needed.")
+        if args.report:
+            report(args.name)
+        elif args.status:
+            done = load_state(Path.home() / "crumpet-setups" / args.name)["done"]
+            for step in STEPS:
+                say(f"{'done' if step in done else '  - '}  {step}")
+        else:
+            run(args.name, args.installer, args.allow_untested_installer)
+    except (Stop, OSError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as error:
+        say(f"\nSTOP: {error}")
+        return 1
+    except (KeyboardInterrupt, EOFError):
+        say("\nStopped. Run the same command again to carry on.")
+        return 130
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

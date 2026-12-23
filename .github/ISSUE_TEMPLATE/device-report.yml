@@ -1,0 +1,87 @@
+name: Device report (new or unverified variant)
+description: Report a crumpet board variant so it can be added to the allowlist
+title: "[device] crumpet variant: <board string or 'unknown'>"
+labels: ["device-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping widen variant support. This is how new boards get verified and
+        added — the same way the Citaq Android 10 port grew.
+
+        **Before you post:** run the probe in [`tools/`](../../tree/main/tools) — it collects
+        everything below and **redacts your DSN / serial / MAC** for you. Paste its output
+        into the log box. Keep logs inside the ``` code fences that are already there, or the
+        `[hidden]` redaction markers get eaten by the renderer and the log looks wrong.
+
+        **Do not paste** your device serial number (DSN), or Wi-Fi/Bluetooth MAC. They
+        identify your specific unit and aren't needed to add a variant. If you spot one in
+        the probe output, the probe missed it — redact it by hand and let us know.
+  - type: input
+    id: board
+    attributes:
+      label: Board string
+      description: e.g. amzn,crumpet-pvt — from the probe, or "unknown" if it refused
+      placeholder: amzn,crumpet-???
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model on the label
+      description: The model number printed on the base of the unit
+      placeholder: C78MP8
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: How far did you get?
+      options:
+        - In download/fastboot mode, nothing written
+        - Booted TWRP (read-only)
+        - Full NAND backup taken
+        - My variant isn't verified yet (that's why I'm reporting)
+        - Something went wrong (describe below)
+    validations:
+      required: true
+  - type: textarea
+    id: probe
+    attributes:
+      label: Probe output
+      description: Paste the whole thing. It's already redacted; sanity-check it anyway.
+      value: |
+        ```
+        (paste tools/echo-probe output here)
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: hashes
+    attributes:
+      label: Early-boot stage hashes
+      description: SHA-256 of preloader / tee1 / lk — the safety gate for reusing the unlock path. The probe prints these.
+      value: |
+        ```
+        preloader:
+        tee1:
+        lk:
+        ```
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Board photos (great if you have them), what the unit came from, anything odd.
+    validations:
+      required: false
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Confirm
+      options:
+        - label: I checked the pasted output and it contains no DSN, serial, or MAC.
+          required: true
+        - label: I understand this is unsupported, at-my-own-risk, and can brick the device.
+          required: true
