@@ -22,8 +22,15 @@ cs = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cs)
 
 IDME, USB, WIFI = "a" * 64, "G0TESTSERIAL", "10.0.0.9:5555"
-BODY = b"good bootloader"
-GOOD = struct.pack("<2I", 0x58881688, len(BODY)).ljust(512, b"\0") + BODY + b"\xff"
+MARCH = "df24712-20210312_072713"
+BODIES = {build: f"code of {build}".encode() for build in cs.LK_BODIES}
+
+
+def image(build):
+    return struct.pack("<2I", 0x58881688, len(BODIES[build])).ljust(512, b"\0") + BODIES[build] + b"\xff"
+
+
+GOOD = image(cs.GOOD_LK)
 
 
 def events(*names): return "".join(json.dumps(dict(event=n)) + "\n" for n in names)
@@ -40,10 +47,11 @@ class FakeRig:
         self.log, self.mode, self.build, self.board = log, "fastboot", cs.GOOD_LK, "crumpet"
         self.adb_path, self.calls, self.pushed, self.commands = "adb", [], [], []
         self.idme, self.install_ok, self.hassmic_up = IDME, True, True
-        self.failure, self.window_closed = HALF, False
+        self.failure, self.window_closed, self.half_built = HALF, False, False
         self.wifi = self.usb = True; self.joined = False; self.wifi_serial = USB; self.drops = 0; self.pushed_to = []
         self.lk = {"lk_a": GOOD, "lk_b": GOOD}
         self.key = self.bundle = self.installer = Path("x")
+        self.details = {}
 
     def sleep(self, _): pass
     def adb(self, *args, **_):
@@ -67,6 +75,10 @@ class FakeRig:
         self.calls.append((name, args))
         if "--getvar-all" in args:
             return 0, json.dumps(dict(board=self.board, fastboot=dict(lk_build_desc=self.build)))
+        if name == "build_echo_fastboot.py":
+            out = Path(args[args.index("--output") + 1]); out.write_text("bundle"); out.with_suffix(".json").write_text("{}")
+        if name == "device_data.py" and self.half_built:
+            return 1, ""
         if name == "run_echo_fastboot.py":
             self.mode = "recovery"
         if name == "backup_device.py":
@@ -120,15 +132,16 @@ class Setup(unittest.TestCase):
         temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
         self.base = Path(temp.name)
         self.rig, self.typed = FakeRig(self.base / "log"), "WRITE"
-        self.mixed = False
+        self.version, self.up = "v1.0.3", self.base / "up"
+        (self.up / "tools").mkdir(parents=True)
         self.build = self.base / "hassmic-crumpet.zip"
         with zipfile.ZipFile(self.build, "w") as z:
             for n in ("hassmic", "main.sh", "device.conf", "hassmic.rc", "wakealign/x.wa", "system/lockdown.sh", "system/sysinstall.sh"):
                 z.writestr(n, n)
             z.writestr("SHA256SUMS", hashlib.sha256(b"hassmic").hexdigest() + "  hassmic\n")
         for name, value in (("newest", lambda p: self.build), ("preflight", lambda r, f: None), ("say", lambda *a: None),
-                            ("GOOD_LK_BODY", (len(BODY), hashlib.sha256(BODY).hexdigest())),
-                            ("get_installer", lambda *a: (Path("x"), dict(version="v1.0.3", mixed_lk=self.mixed))),
+                            ("LK_BODIES", {b: (len(d), hashlib.sha256(d).hexdigest()) for b, d in BODIES.items()}),
+                            ("get_installer", lambda *a: (self.up, next(i for i in cs.INSTALLERS.values() if i["version"] == self.version))),
                             ("ask", lambda t: self.typed if "WRITE" in t else "yes")):
             patch = mock.patch.object(cs, name, value); patch.start(); self.addCleanup(patch.stop)
 
@@ -156,19 +169,48 @@ class Setup(unittest.TestCase):
         self.assertFalse([a for _, a in self.rig.calls if "--no-button-fastboot" in a or "--skip-bootchain" in a])
 
     def test_old_bootloader_or_other_board_stops_first(self):
-        self.rig.build = "df24712-20210312_072713"
+        self.rig.build = MARCH
+        self.go("but v1.0.4 can")
+        self.rig.build = "daaf8c4-20210730_062616"
         self.go("single Amazon update")
         self.rig.build, self.rig.board = cs.GOOD_LK, "doebrite"
         self.go("not a crumpet")
-        self.assertEqual(len(self.rig.calls), 2)
+        self.assertEqual(len(self.rig.calls), 3)
 
     def test_mixed_slots(self):
-        self.rig.lk["lk_a"] = b"old"
-        self.go("only looks in lk_a")
+        for old in (b"never seen", image(MARCH)):
+            self.rig = FakeRig(self.base / "log")
+            self.rig.lk["lk_a"], self.version = old, "v1.0.3"
+            self.go("only looks in lk_a")
+            self.assertFalse(self.rig.writes())
+            self.version = "v1.0.4"
+            self.go()
+            self.assertEqual(len(self.rig.writes()), 1)
+            (self.base / "e" / "state.json").unlink()
+
+    def test_unknown_bootloader_in_both_slots(self):
+        self.version, self.rig.lk = "v1.0.4", {"lk_a": b"x", "lk_b": b"y"}
+        self.go("Neither slot")
         self.assertFalse(self.rig.writes())
-        self.mixed = True
+
+    def test_recovery_is_built_for_the_bootloader(self):
+        self.version, self.rig.build, self.rig.lk = "v1.0.4", MARCH, {"lk_a": image(MARCH), "lk_b": image(MARCH)}
+        (self.up / "tools" / "lk_profiles.py").write_text("")
+        self.rig.half_built = True
+        self.go("couldn't build")
+        self.rig.half_built = False
         self.go()
-        self.assertEqual(len(self.rig.writes()), 1)
+        self.assertEqual(self.count("build_echo_fastboot.py"), 2)                       # the half-built one wasn't used
+        for name in ("build_echo_fastboot.py", "device_data.py"):
+            args = next(a for n, a in self.rig.calls if n == name)
+            self.assertEqual(args[args.index("--lk-build") + 1], MARCH)
+        self.assertIn(MARCH, self.rig.bundle.name)
+        cs.run("second", rig=FakeRig(self.base / "log"), base=self.base)                # another Echo, another bootloader
+        self.assertEqual(len(list(self.up.glob("crumpet-setup-recovery-*.bin"))), 2)
+
+    def test_v103_isnt_given_an_option_it_doesnt_have(self):
+        self.go()
+        self.assertFalse([a for _, a in self.rig.calls if "--lk-build" in a])
 
     def test_hassmic_goes_over_wifi_and_falls_back_to_usb(self):
         self.go()

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -45,6 +46,19 @@ class RealInstaller(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("upstream_test_root_adb", path)
         cls.up = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(cls.up)
+
+    def test_we_know_the_bootloaders_and_options_they_do(self):
+        spec = importlib.util.spec_from_file_location("crumpet_setup", ROOT / "crumpet-setup.py")
+        cs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cs)
+        if not (Path(WHERE) / "tools" / "lk_profiles.py").is_file():
+            self.skipTest("v1.0.3 and older know one bootloader")
+        import lk_profiles
+        theirs = {p.build: (p.body_size, p.body_sha256) for p in lk_profiles.profiles_for_board("crumpet")}
+        self.assertEqual(cs.LK_BODIES, theirs)
+        for name in ("build_echo_fastboot.py", "device_data.py"):
+            text = subprocess.run([sys.executable, str(Path(WHERE) / "tools" / name), "--help"], capture_output=True, text=True).stdout
+            self.assertIn("--lk-build", text)
 
     def test_their_own_tests_pass_with_the_hook_on(self):
         """Their image-building tests, run through the hook, on their fixtures: images stay valid and carry our files."""

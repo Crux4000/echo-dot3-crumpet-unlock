@@ -25,13 +25,14 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: early test version.** One `pvt` Echo has been through all nine steps with beta 1 and works in Home Assistant
-> ([report](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1), thanks **@dzatoah**). No `mp-prq` Echo has done a
-> full run yet, and the changes since beta 1 have only been tested against a simulated Echo.
+> **Status: early test version.** Two people have run the whole setup on a real Echo
+> ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1)): **@dzatoah** on a `pvt` board with beta 1, working
+> in Home Assistant, and **@thalele** on an `mp-prq` board with beta 3, still being tried out in Home Assistant. Both used
+> installer v1.0.3. **Support for v1.0.4 and older bootloaders is new, and has only been tested against a simulated Echo.**
 
 ## Testers wanted
 
-The best first tests are Echos that are easy to replace and already have the right bootloader. **Stop at step 5 if you're
+The best tests are Echos that are easy to replace, above all ones with an older bootloader or a mix of two. **Stop at step 5 if you're
 unsure**: nothing before you type `WRITE` changes the Echo's software, and a report from there is
 still useful. (Starting the recovery can cause small housekeeping writes to the data area, as a normal boot does.)
 
@@ -66,7 +67,7 @@ If it stops, fix what it says and run the same command again. It picks up where 
 
 1. **Solder the USB cable.** Three wires: [docs/HARDWARE.md](docs/HARDWARE.md).
 2. **Get the two downloads** and leave both zips in your Downloads folder, still zipped:
-   - `echo-mt8167-installer.zip` **v1.0.3** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
+   - `echo-mt8167-installer.zip` **v1.0.4** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
    - `hassmic-crumpet.zip` from [this repo's Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases).
 3. **Install `adb`.** Ubuntu/Debian: `sudo apt install adb python3-venv`. Windows: Android platform-tools, on your PATH, plus
    the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Windows is untested; Linux is the safer choice.
@@ -75,14 +76,23 @@ If it stops, fix what it says and run the same command again. It picks up where 
    - Windows: double-click `Setup-Windows.bat`
 5. **Follow the prompts.** Use a different `--name` for each Echo.
 
-## If it says your bootloader is too old
+## Which bootloaders work
 
-It needs build `6f7225e-20230407_002912`. A never-updated Echo can have an older one. On the one unit we had like that, setting
-it up in the Alexa app and letting it take **one** Amazon update moved it to the right build. An update can't be undone.
+Step 1 tells you which one your Echo has.
 
-That one update leaves the new bootloader in slot B and the old one in slot A. **Installer v1.0.3 can't handle that mix**, so
-the plan step stops there with nothing written. Don't use `--no-button-fastboot` to force it: an owner who did, and stopped
-before root, was left with no way back in.
+| Bootloader | v1.0.3 | v1.0.4 |
+|---|---|---|
+| `6f7225e-20230407_002912` | Yes | Yes |
+| `0db8914-20221005_064411` | No | Yes |
+| `24eb7bc-20220827_065252` | No | Yes |
+| `8f885ae-20210414_064357` | No | Yes |
+| `df24712-20210312_072713` | No | Yes |
+| A different one in each slot, as one Amazon update can leave it | Only if slot A has the 2023 one | If either slot has one from this list |
+
+- **Older bootloaders come with older Fire OS versions.** This repo's hassmic build hasn't been tried on those yet.
+- **Something else?** Please open an issue with the build number. An Amazon update may move it to one that works, but can't be
+  undone.
+- **Don't use `--no-button-fastboot`** to force it: an owner who did, and stopped before root, was left with no way back in.
 
 ## If something looks wrong
 

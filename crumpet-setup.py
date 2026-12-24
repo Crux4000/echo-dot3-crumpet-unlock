@@ -36,12 +36,23 @@ ROOT = Path(__file__).resolve().parent
 ADDONS = ROOT / "postroot" / "root-adb-addons"
 HOOK = ROOT / "hooks" / "boot_hook.py"
 INSTALLER_PAGE = "https://github.com/Devily0204/echo-mt8167-installer/releases"
-# Release zips read and dry-tested against this repo. mixed_lk: accepts the good bootloader in lk_b when lk_a is older.
-INSTALLERS = {
-    "b2db66150f107bfcbbd8d3f60871a516fb8a10c233f959eeb6a2b59cd798d39b": {"version": "v1.0.3", "mixed_lk": False},
-}
 GOOD_LK = "6f7225e-20230407_002912"
-GOOD_LK_BODY = (233532, "088639251451affc04b21b8491fe46b0e315c307d1fb4f14033aeee812be5b41")
+# Bootloader builds echo-mt8167-installer knows: size and SHA-256 of the code inside lk_a / lk_b
+LK_BODIES = {
+    GOOD_LK: (233532, "088639251451affc04b21b8491fe46b0e315c307d1fb4f14033aeee812be5b41"),
+    "0db8914-20221005_064411": (233532, "9c92a5e25f0199cfb793bf89949986eeccb83cf1ba918c4ef660ae34bf7a318a"),
+    "24eb7bc-20220827_065252": (233508, "a1c958ad856a44afa61c604862c6c1bd0032eac73c98cef3501c79e2c0b27dd3"),
+    "8f885ae-20210414_064357": (232680, "01d3eb98502b483953bda99cef04ff0a81dd7c47442f60d3e66aa3a6c29d664a"),
+    "df24712-20210312_072713": (233832, "be7ace2f9cda6686a91014c10a29339efa814dd81c434ec88e6519269c268bcd"),
+}
+# Release zips read and dry-tested against this repo.
+# lks: bootloaders it can unlock. mixed_lk: it also looks in lk_b, for when an Amazon update left lk_a behind.
+INSTALLERS = {
+    "036289a96404e842e790ed9b215f6d703a6b92794181e4cda15b605cce57f02b":
+        {"version": "v1.0.4", "lks": tuple(LK_BODIES), "mixed_lk": True},
+    "b2db66150f107bfcbbd8d3f60871a516fb8a10c233f959eeb6a2b59cd798d39b":
+        {"version": "v1.0.3", "lks": (GOOD_LK,), "mixed_lk": False},
+}
 RECOVERY = "0123456789ABCDEF"                 # the RAM recovery's fixed ADB serial
 MUST_HAVE = {"brhgptpl_0", "lk_a", "lk_b", "tee1", "boot_a", "boot_b", "idme_nand", "misc"}
 H = "/data/local/hassmic"
@@ -353,7 +364,7 @@ def get_installer(zip_path, allow_untested, base):
             raise Stop(f"{zip_path} isn't a version that has been checked with this tool, so it won't be run.\nSHA-256 {digest}\n"
                        f"Checked: {', '.join(i['version'] for i in INSTALLERS.values())}. "
                        "--allow-untested-installer goes ahead anyway, at your own risk.")
-        details = {"version": f"untested ({digest[:12]})", "mixed_lk": None}
+        details = {"version": f"untested ({digest[:12]})", "lks": tuple(LK_BODIES), "mixed_lk": None}
     folder = base / "installers" / digest[:16]
     if not (folder / "unpacked.ok").is_file():
         shutil.rmtree(folder, ignore_errors=True)
@@ -386,11 +397,14 @@ def unpack_hassmic(zip_path, folder):
     return [(p, p.name) for p in sorted(files)]
 
 
-def good_lk(path):
+def lk_in(path):
+    """Which known bootloader build a backed-up lk partition holds, or None."""
     data = path.read_bytes()
-    size, want = GOOD_LK_BODY
-    return (len(data) > 512 + size and struct.unpack_from("<2I", data) == (0x58881688, size)
-            and hashlib.sha256(data[512:512 + size]).hexdigest() == want)
+    for build, (size, want) in LK_BODIES.items():
+        if (len(data) > 512 + size and struct.unpack_from("<2I", data) == (0x58881688, size)
+                and hashlib.sha256(data[512:512 + size]).hexdigest() == want):
+            return build
+    return None
 
 
 def check_backup(folder):
@@ -517,14 +531,23 @@ def preflight(rig, folder):
             say("The installer is fetching the Amazon files it needs, from Amazon (once only)...")
             if rig.tool("donor_ota.py", "--download", "--out", cache, *extra, show=True)[0]:
                 raise Stop("That download failed. Check this PC's internet and run this again.")
-    bundle = rig.installer / "crumpet-setup-recovery.bin"
+
+
+def make_recovery(rig, build):
+    """Build the recovery image for this Echo's bootloader. Each bootloader needs its own."""
+    bundle = rig.installer / f"crumpet-setup-recovery-{build}.bin"
     if not (bundle.is_file() and bundle.with_suffix(".json").is_file()):
         say("Building the recovery image (it only ever runs from the Echo's memory)...")
-        if rig.tool("build_echo_fastboot.py", "--kernel", cache / "zImage-dtb", "--ramdisk",
-                    rig.installer / "assets/recovery/crumpet-initramfs.cpio.gz", "--slot", "b", "--board", "crumpet",
-                    "--lk-loader", "--output", bundle)[0] or rig.tool("device_data.py", "--bundle", bundle)[0]:
-            bundle.unlink(missing_ok=True)
-            raise Stop(f"The installer couldn't build its recovery image. Details: {rig.log}")
+        # Under another name until both parts are done, so a half-built one is never used
+        draft = bundle.with_name("draft-" + bundle.name)
+        for_lk = ("--lk-build", build) if (rig.installer / "tools" / "lk_profiles.py").is_file() else ()
+        if (rig.tool("build_echo_fastboot.py", "--kernel", rig.installer / "donor-cache" / "zImage-dtb", "--ramdisk",
+                     rig.installer / "assets/recovery/crumpet-initramfs.cpio.gz", "--slot", "b", "--board", "crumpet",
+                     "--lk-loader", "--output", draft, *for_lk)[0]
+                or rig.tool("device_data.py", "--bundle", draft, *for_lk)[0]):
+            raise Stop(f"The installer couldn't build its recovery image. Nothing was changed. Details: {rig.log}")
+        draft.with_suffix(".json").replace(bundle.with_suffix(".json"))
+        draft.replace(bundle)
     rig.bundle = bundle
 
 
@@ -553,16 +576,22 @@ Put the Echo into Fastboot (wiring: docs/HARDWARE.md):
             say("Not seen yet (USB 0bb4:0c01). Check the wires and try the button again. Ctrl+C stops.\n" + HUB_TIP)
     if info.get("board") != "crumpet":
         raise Stop(f"This is a {info.get('board')}, not a crumpet. Nothing was changed.")
-    build = info["fastboot"].get("lk_build_desc")
-    if build != GOOD_LK:
-        raise Stop(f"""This Echo's bootloader is {build}. This method needs {GOOD_LK}.
-Nothing was changed. What worked on the one unit we had like this was a single Amazon update:
+    build = str(info["fastboot"].get("lk_build_desc")).strip().lower()
+    if build not in rig.details["lks"]:
+        if build in LK_BODIES:
+            newer = next(i["version"] for i in INSTALLERS.values() if build in i["lks"])
+            raise Stop(f"This Echo's bootloader is {build}. Installer {rig.details['version']} can't unlock that one, but {newer} can.\n"
+                       f"Nothing was changed. Download {newer} from\n  {INSTALLER_PAGE}\nand run this again.")
+        raise Stop(f"""This Echo's bootloader is {build}, which isn't one this can unlock.
+Nothing was changed. Please open an issue with that build number: {ISSUES}
+What worked on one Echo with an unsupported bootloader was a single Amazon update:
   1. Power it up normally and set it up in the Alexa app.
   2. Leave it plugged in until it has updated and restarted.
   3. Block its internet access at your router straight away.
   4. Run this same command again.
 An update can't be undone.""")
     say(f"Bootloader {build}: supported.")
+    make_recovery(rig, build)
 
 
 def step_recovery(rig, folder, state):
@@ -587,14 +616,16 @@ def step_backup(rig, folder, state):
 def step_plan(rig, folder, state):
     need_same_echo(rig, state)
     files = check_backup(Path(state["backup"]))
-    good = [slot for slot in ("lk_a", "lk_b") if good_lk(files[slot])]
-    say("Supported bootloader found in: " + (", ".join(good) or "neither slot"))
+    found = {slot: lk_in(files[slot]) for slot in ("lk_a", "lk_b")}
+    say("Bootloaders: " + ", ".join(f"{slot} {build or 'unknown'}" for slot, build in found.items()))
+    good = [slot for slot, build in found.items() if build in rig.details["lks"]]
     if not good:
         raise Stop("Neither slot holds the supported bootloader, so this can't go on. Nothing was written.")
     if "lk_a" not in good and rig.details["mixed_lk"] is False:
         raise Stop(f"""One Amazon update leaves the good bootloader in lk_b only, and installer {rig.details['version']} only looks in lk_a.
 Nothing was written. Don't use --no-button-fastboot to get past this: it can leave you with no way back in.
-Their next release is expected to handle it. Your backup is kept; until then the Echo still works as normal.""")
+v1.0.4 looks in both: download it from {INSTALLER_PAGE}
+and run this again. The Echo still works as normal.""")
     common = ["--adb", rig.adb_path, "--serial", RECOVERY]
     cache = rig.installer / "donor-cache"
     if rig.tool("install_bootchain.py", *common, "--work", folder / f"plan-bootchain-{stamp()}", "--donor-dir", cache,
