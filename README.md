@@ -108,6 +108,21 @@ Step 1 tells you which one your Echo has.
   **Sendspin pairing token** for the Echo in the ESPHome integration. They were on Home Assistant 2026.11+ and Music
   Assistant 2.10.9+.
 
+## Updating
+
+Three different things, and only one of them needs updating day to day:
+
+- **The satellite software (hassmic):** goes over Wi-Fi, no USB needed.
+  1. Get the newest version of this repo, and the newest `hassmic-crumpet.zip` from the
+     [Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases) into Downloads, still zipped.
+  2. On the computer that set the Echo up: `./setup.sh --name kitchen --update` (Windows:
+     `py -3 crumpet-setup.py --name kitchen --update`). If the Echo's address has changed, add `--ip` and the new one.
+  3. Your settings and the unlock stay as they are. If the new version doesn't start, the old one is put back.
+- **The unlock:** needs USB, and there's normally no reason to touch it once it works.
+- **Amazon's firmware:** you don't want those updates. They could undo the unlock, so keep the block below.
+
+Don't use **Online updates** on the Echo's settings page: it hasn't been tested with this setup.
+
 ## Block it at the router
 
 Block the Echo's MAC address from the internet, not from your own network. The setup shows you the address. Otherwise an

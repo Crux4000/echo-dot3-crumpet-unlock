@@ -403,6 +403,135 @@ class RealProcesses(unittest.TestCase):
         self.assertEqual(signal.getsignal(signal.SIGINT), before)
 
 
+@unittest.skipUnless(sys.platform == "linux", "runs the Echo's shell commands for real")
+class Update(unittest.TestCase):
+    """A pretend Echo whose files are real, so the copy, swap and way back run as written."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(); self.addCleanup(temp.cleanup)
+        self.base = Path(temp.name); self.echo = self.base / "echo"; self.sys = self.echo / "sys"
+        (self.base / "e").mkdir(); self.sys.mkdir(parents=True)
+        cs.save_state(self.base / "e", dict(done=list(cs.STEPS), ip="10.0.0.9", ro_serial=USB))
+        (self.echo / "launcher").write_text(""); (self.echo / "hassmic.conf").write_text("mine")
+        self.fill(self.sys, "old"); self.zip("new")
+        self.boots = 0; self.broken = (); self.cut = None; self.count = 0; self.online = True; self.said = []; self.answer = "yes"
+        for name, value in (("H", str(self.echo)), ("S", str(self.sys)), ("BB", ""), ("newest", lambda p: self.source),
+                            ("say", self.said.append), ("ask", lambda t: self.answer)):
+            patch = mock.patch.object(cs, name, value); patch.start(); self.addCleanup(patch.stop)
+
+    FILES = {"main.sh": "main ", "hassmic": "bin ", "lockdown.sh": "lock ", "device.conf": "DAEMON_GROUPS=1\n#",
+             "runas": "#!/bin/sh\necho uid=5100 #", "plugrun": "", "otatool": "", "mixcap": "", "mixplay": "", "pryon_test": ""}
+
+    def fill(self, folder, version):
+        for name, text in self.FILES.items():
+            (folder / name).write_text(text + version)
+
+    def zip(self, version):
+        self.source = self.base / f"hassmic-crumpet-{version}.zip"
+        with zipfile.ZipFile(self.source, "w") as z:
+            for name, text in self.FILES.items():
+                z.writestr(("system/" if name == "lockdown.sh" else "") + name, text + version)
+            z.writestr("wakealign/x.wa", version)
+            z.writestr("SHA256SUMS", hashlib.sha256(("bin " + version).encode()).hexdigest() + "  hassmic\n")
+
+    def version(self): return (self.sys / "hassmic").read_text().split()[1]
+
+    def step(self):
+        self.count += 1
+        if self.count == self.cut:
+            raise cs.Dropped("error: closed")
+
+    # the parts of Rig that update() uses
+    def sleep(self, _): pass
+    def note(self, _): pass
+    def devices(self): return [(WIFI, "device")] if self.online else []
+    def adb(self, *args, **_):
+        self.boots += "reboot" in args
+        return 0, ""
+
+    def push(self, dev, local, remote):
+        self.step(); Path(remote).write_bytes(Path(local).read_bytes())
+
+    def shell(self, dev, cmd):
+        if "serialno" in cmd: return USB
+        if cmd == "id": return "uid=0(root)"
+        if "boot_id" in cmd: return f"boot {self.boots}"
+        if "65C5" in cmd: return ":65C5" if self.sys.is_dir() and self.version() not in self.broken else ""
+        if "wlan0" in cmd: return "inet addr:10.0.0.9"
+        if "boot.log" in cmd or "pidof" in cmd: return ""
+        cmd = cmd.replace("chown -R 0:0 .", "true").replace("/sbin/root-adb/hassmic.sh", str(self.echo / "launcher"))
+        half = self.count + 1 == -(self.cut or 0)                 # the command ran, but its answer never arrived
+        self.step()
+        out = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True)
+        if half: raise cs.Dropped("error: closed")
+        return (out.stdout + out.stderr).strip()
+
+    def go(self, stop=None, **options):
+        if stop is None:
+            return cs.update("e", rig=self, base=self.base, **options)
+        with self.assertRaisesRegex(cs.Stop, stop):
+            cs.update("e", rig=self, base=self.base, **options)
+
+    def left(self): return sorted(p.name for p in self.echo.iterdir())
+
+    CLEAN = ["hassmic.conf", "launcher", "sys"]
+
+    def test_update_keeps_settings_and_cleans_up(self):
+        self.go()
+        self.assertEqual((self.version(), self.left(), self.boots), ("new", self.CLEAN, 1))
+        self.assertEqual((self.echo / "hassmic.conf").read_text(), "mine")
+        self.assertIn("LED_CUSTOM=0", (self.sys / "device.conf").read_text())
+        self.go()                                                          # the same zip again
+        self.assertIn("already has", self.said[-1]); self.assertEqual(self.boots, 1)
+
+    def test_a_version_that_wont_start_is_replaced_by_the_old_one(self):
+        self.broken = ("new",)
+        self.go("The old one is back and running")
+        self.assertEqual((self.version(), self.left(), self.boots), ("old", self.CLEAN, 2))
+
+    def test_a_dropped_connection_at_any_point_never_loses_the_old_version(self):
+        self.go(); total = self.count
+        self.assertGreater(total, 15)
+        for sign in (1, -1):                                               # before the command, or after it ran
+            for at in range(1, total + 1):
+                for broken in ((), ("new",)):
+                    with self.subTest(at=sign * at, broken=broken):
+                        for path in self.echo.glob("sys*"):
+                            cs.shutil.rmtree(path)
+                        self.sys.mkdir(); self.fill(self.sys, "old")
+                        self.count, self.cut, self.broken = 0, sign * at, broken
+                        with contextlib.suppress(cs.Stop):
+                            self.go()
+                        self.cut = None
+                        held = {(p / "hassmic").read_text().split()[1] for p in self.echo.glob("sys*") if (p / "hassmic").is_file()}
+                        self.assertTrue(self.sys.is_dir() or (self.echo / "sys.old").is_dir())
+                        self.assertTrue("old" in held or not broken)
+                        with contextlib.suppress(cs.Stop):
+                            self.go()                                      # the same command again
+                        self.assertEqual(self.version(), "old" if broken else "new")
+                        self.assertEqual(self.left(), self.CLEAN)
+
+    def test_echo_that_vanishes_is_sorted_out_next_time(self):
+        for self.broken, ends in (((), "new"), (("new",), "old")):
+            real, self.online = cs.restart_and_wait, True
+            with mock.patch.object(cs, "restart_and_wait", lambda *a: (None, False)):
+                self.go("checks the update")
+            self.assertIn("sys.old", self.left())
+            with contextlib.suppress(cs.Stop):
+                self.go()
+            self.assertEqual((self.version(), self.left()), (ends, self.CLEAN))
+            self.fill(self.sys, "old")
+
+    def test_refusals_change_nothing(self):
+        self.go("--ip needs", ip="kitchen")
+        self.online = False; self.go("add --ip"); self.online = True
+        self.answer = "no"; self.go("Stopped"); self.answer = "yes"
+        (self.echo / "hassmic.conf").unlink(); self.go("isn't switched on")
+        cs.save_state(self.base / "e", dict(done=["fastboot"])); self.go("hasn't finished")
+        self.source = None
+        self.assertEqual((self.version(), self.boots), ("old", 0))
+
+
 class Pieces(unittest.TestCase):
     def test_unknown_installer_is_refused_and_paths_are_checked(self):
         with tempfile.TemporaryDirectory() as temp:

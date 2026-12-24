@@ -3,6 +3,7 @@
 
     python3 crumpet-setup.py            set up an Echo; run it again to carry on after a stop
     python3 crumpet-setup.py --name kitchen
+    python3 crumpet-setup.py --update   put a newer hassmic on a finished Echo, over Wi-Fi
     python3 crumpet-setup.py --status
     python3 crumpet-setup.py --report   make a log with your private details removed, for a bug report
 
@@ -62,6 +63,7 @@ WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
 STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
 HUB_TIP = "If USB keeps dropping or never shows up, try a plain USB 2.0 hub between the PC and the Echo."
 ISSUES = "https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues"
+RELEASES = "https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases"
 UDEV = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", ATTR{idProduct}=="0c01", MODE="0666"'
 
 
@@ -759,8 +761,13 @@ def step_wifi(rig, folder, state):
     say(f"On Wi-Fi at {ip}.")
 
 
-def copy_hassmic(rig, dev, files, conf):
-    """Copy and check everything. The old copy stays in use until the new one is complete, so this is safe to repeat."""
+def copy_hassmic(rig, dev, files, conf=None):
+    """Copy and check everything. The old copy stays in use until the new one is complete, so this is safe to repeat.
+
+    With `conf` this is a first install. Without it, it's an update: the owner's hassmic.conf is left alone and the
+    old version is kept as sys.old, to go back to.
+    """
+    not_on = "It isn't switched on." if conf else "The old version is still in place."
     rig.shell(dev, "for p in $(pidof hassmic); do kill $p; done")
     rig.shell(dev, f"rm -rf {S}.new; mkdir -p {S}.new")
     for local, name in files:
@@ -769,16 +776,83 @@ def copy_hassmic(rig, dev, files, conf):
     # Fire OS's own chmod ignores "chmod 755 ." without saying so; busybox's works
     rig.shell(dev, f"cd {S}.new && chown -R 0:0 . && chmod 0644 * && chmod 0755 hassmic runas plugrun otatool "
                    f"mixcap mixplay pryon_test *.sh && {BB} chmod 755 {S}.new")
+    if rig.shell(dev, f"{BB} stat -c %A {S}.new; {BB} find {S}.new -perm -o+w -o -perm -g+w").splitlines() != ["drwxr-xr-x"]:
+        raise Stop(f"hassmic's files have the wrong permissions, so the launcher would refuse them. {not_on}")
+    if "No such" in rig.shell(dev, f"ls {S}.new/main.sh {S}.new/hassmic {S}.new/device.conf {S}.new/lockdown.sh 2>&1"):
+        raise Stop(f"Some hassmic files didn't arrive. {not_on}")
+    groups = rig.shell(dev, f"grep ^DAEMON_GROUPS= {S}.new/device.conf").partition("=")[2]
+    if "uid=5100" not in rig.shell(dev, f"{S}.new/runas puffin {groups} id"):
+        raise Stop(f"hassmic's user check failed. {not_on}")
+    if not conf:
+        # A retry can land here with the swap half or fully done, so a sys.old that exists is never replaced
+        rig.shell(dev, f"{{ [ -d {S}.old ] || mv {S} {S}.old; }} && rm -rf {S} && mv {S}.new {S}; sync")
+        return
     rig.shell(dev, f"rm -rf {S}.old; [ -d {S} ] && mv {S} {S}.old; mv {S}.new {S} && rm -rf {S}.old")
-    if rig.shell(dev, f"{BB} stat -c %A {S}; {BB} find {S} -perm -o+w -o -perm -g+w").splitlines() != ["drwxr-xr-x"]:
-        raise Stop("hassmic's files have the wrong permissions, so the launcher would refuse them. It isn't switched on.")
-    if "No such" in rig.shell(dev, f"ls {S}/main.sh {S}/hassmic {S}/device.conf {S}/lockdown.sh 2>&1"):
-        raise Stop("Some hassmic files didn't arrive. It isn't switched on.")
-    groups = rig.shell(dev, f"grep ^DAEMON_GROUPS= {S}/device.conf").partition("=")[2]
-    if "uid=5100" not in rig.shell(dev, f"{S}/runas puffin {groups} id"):
-        raise Stop("hassmic's user check failed. It isn't switched on.")
     rig.push(dev, conf, f"{H}/hassmic.conf")          # this file is the on switch, so it goes last
     rig.shell(dev, f"chown 0:0 {H} {H}/hassmic.conf; {BB} chmod 755 {H}; {BB} chmod 644 {H}/hassmic.conf")
+
+
+def hassmic_files(source, temp):
+    """Everything that goes in the Echo's hassmic folder, as [(local file, name on the Echo)]."""
+    files = unpack_hassmic(source, temp / "pkg")
+    boot = temp / "boot.sh"
+    boot.write_bytes(b"#!/system/bin/sh\n# hassmic is started from the boot image; main.sh calls back through this\n"
+                     b'exec /sbin/root-adb/busybox sh /sbin/root-adb/hassmic.sh "$@"\n')
+    return [*files, (boot, "boot.sh")]
+
+
+def copy_with_retries(rig, dev, state, source, files, conf=None):
+    for attempt in range(1, 4):
+        say(f"Copying hassmic over {'Wi-Fi' if ':' in dev else 'USB'} ({source.name}, {len(files)} files)...")
+        try:
+            copy_hassmic(rig, dev, files, conf)
+            return dev
+        except Dropped:
+            if attempt == 3:
+                raise
+            say("The connection dropped. Reconnecting and starting the copy again...")
+            dev = any_root(rig, state, wait=120)
+            if not dev:
+                raise
+
+
+def is_listening(rig, dev):
+    # 0x65C5 = port 26053, state 0A = listening
+    return ":65C5" in rig.shell(dev, "grep -E ':65C5 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6")
+
+
+def comes_up(rig, dev, minutes):
+    for _ in range(minutes * 12):
+        if is_listening(rig, dev):
+            return True
+        rig.sleep(5)
+    return False
+
+
+def restart_and_wait(rig, dev, state):
+    """Restart the Echo and wait for hassmic. Returns (device or None if it never came back, is hassmic up)."""
+    boot_id = "cat /proc/sys/kernel/random/boot_id"
+    say("Restarting the Echo and waiting for hassmic (up to 8 minutes)...")
+    before = rig.shell(dev, boot_id)
+    rig.adb("-s", dev, "reboot")
+    rig.sleep(30)
+    dev = any_root(rig, state, wait=240)
+    if not dev:
+        return None, False
+    for _ in range(48):
+        try:
+            # Still the same boot: it hasn't restarted yet, so what's running now says nothing about the new files
+            if (not before or rig.shell(dev, boot_id) != before) and is_listening(rig, dev):
+                state["ip"] = wifi_ip(rig, dev) or state.get("ip")
+                return dev, True
+        except Dropped:
+            dev = any_root(rig, state, wait=60) or dev
+        rig.sleep(5)
+    return dev, False
+
+
+def show_hassmic_log(rig, dev):
+    say(rig.shell(dev, f"tail -30 {H}/boot.log; logcat -d -s rootadb-hassmic | tail -10"))
 
 
 def step_hassmic(rig, folder, state):
@@ -790,43 +864,17 @@ def step_hassmic(rig, folder, state):
         raise Stop("hassmic-crumpet.zip has gone. Put it back in Downloads and run this again.")
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
-        files = unpack_hassmic(source, temp / "pkg")
-        boot, conf = temp / "boot.sh", temp / "hassmic.conf"
-        boot.write_bytes(b"#!/system/bin/sh\n# hassmic is started from the boot image; main.sh calls back through this\n"
-                         b'exec /sbin/root-adb/busybox sh /sbin/root-adb/hassmic.sh "$@"\n')
+        files, conf = hassmic_files(source, temp), temp / "hassmic.conf"
         conf.write_bytes(b"# Delete this file and reboot = stock Fire OS with Alexa.\n"
                          b"# ADB_WIFI=1: leave ADB over Wi-Fi open (your own network only, key required).\nADB_WIFI=1\n")
-        files.append((boot, "boot.sh"))
-        for attempt in range(1, 4):
-            say(f"Copying hassmic over {'Wi-Fi' if ':' in dev else 'USB'} ({source.name}, {len(files)} files)...")
-            try:
-                copy_hassmic(rig, dev, files, conf)
-                break
-            except Dropped:
-                if attempt == 3:
-                    raise
-                say("The connection dropped. Reconnecting and starting the copy again...")
-                dev = any_root(rig, state, wait=120)
-                if not dev:
-                    raise
-    say("Restarting the Echo and waiting for hassmic (up to 8 minutes)...")
-    rig.adb("-s", dev, "reboot")
-    rig.sleep(30)
-    dev = any_root(rig, state, wait=240)
+        dev = copy_with_retries(rig, dev, state, source, files, conf)
+    dev, up = restart_and_wait(rig, dev, state)
     if not dev:
         raise Stop("It hasn't come back over Wi-Fi or USB. Give it a few minutes and run this again.")
-    for _ in range(48):
-        try:
-            # 0x65C5 = port 26053, state 0A = listening
-            if ":65C5" in rig.shell(dev, "grep -E ':65C5 [0-9A-F]+:0000 0A' /proc/net/tcp /proc/net/tcp6"):
-                state["ip"] = wifi_ip(rig, dev) or state.get("ip")
-                say("hassmic is running.")
-                return
-        except Dropped:
-            dev = any_root(rig, state, wait=60) or dev
-        rig.sleep(5)
-    say(rig.shell(dev, f"tail -30 {H}/boot.log; logcat -d -s rootadb-hassmic | tail -10"))
-    raise Stop("hassmic didn't start. Its log is above.")
+    if not up:
+        show_hassmic_log(rig, dev)
+        raise Stop("hassmic didn't start. Its log is above.")
+    say("hassmic is running.")
 
 
 def step_done(rig, folder, state):
@@ -838,6 +886,70 @@ Finished. In Home Assistant:
   3. Leave Assistant on "preferred", and pick its room.
   4. Say "Alexa, what time is it?"
 Then the USB cable can come out. Copy {state.get('backup')} somewhere safe, and never share it.""")
+
+
+def go_back(rig, dev, state):
+    """Put the version from before the update back. Returns whether hassmic runs again."""
+    rig.shell(dev, f"[ -d {S}.old ] && rm -rf {S} && mv {S}.old {S}; sync")
+    return restart_and_wait(rig, dev, state)[1]
+
+
+def update(name, ip=None, rig=None, base=None):
+    """Put the newest downloaded hassmic on an Echo that has been through the setup. The unlock isn't touched."""
+    folder = (base or Path.home() / "crumpet-setups") / name
+    state = load_state(folder)
+    if "hassmic" not in state["done"]:
+        raise Stop(f"'{name}' hasn't finished the setup on this computer, so there's nothing to update. Use the --name you gave it then.")
+    if ip:
+        if not re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", ip):
+            raise Stop("--ip needs an address like 192.168.1.50")
+        state["ip"] = ip
+    rig = rig or Rig(folder / "setup.log")
+    source = newest("hassmic-crumpet*.zip")
+    if source is None:
+        raise Stop(f"Download the new hassmic-crumpet.zip and leave it in Downloads: {RELEASES}")
+    dev = any_root(rig, state, wait=30)
+    if not dev:
+        raise Stop(f"Can't reach '{name}' at {state.get('ip')} or over USB. Is it on? If its address has changed, add --ip and the new one.\n"
+                   "It has to be this computer, because the Echo only trusts the one that set it up.")
+    # sys.old is only there if an earlier update never got as far as checking itself
+    if "yes" in rig.shell(dev, f"[ -d {S}.old ] && echo yes"):
+        say("Checking on an earlier update...")
+        if "yes" in rig.shell(dev, f"[ -f {S}/main.sh ] && echo yes") and comes_up(rig, dev, 3):
+            rig.shell(dev, f"rm -rf {S}.old")
+        else:
+            say("It didn't finish. Putting the version from before it back first...")
+            if not go_back(rig, dev, state):
+                raise Stop("hassmic still isn't running. Give it a few minutes and run this again. If that doesn't help, "
+                           f"run it with --report and open an issue: {ISSUES}")
+            dev = any_root(rig, state, wait=60) or dev
+    if "No such" in rig.shell(dev, f"ls {S}/main.sh {H}/hassmic.conf /sbin/root-adb/hassmic.sh 2>&1"):
+        raise Stop("hassmic isn't switched on on this Echo, so there's nothing to update.")
+    with tempfile.TemporaryDirectory() as temp:
+        files = hassmic_files(source, Path(temp))
+        there = dict(line.split(None, 1)[::-1] for line in rig.shell(dev, f"cd {S} && {BB} sha256sum *").splitlines()
+                     if re.match(r"[0-9a-f]{64}\s", line))
+        # device.conf gets a line added on the Echo, so it never matches
+        if all(there.get(remote) == sha256(local) for local, remote in files if remote != "device.conf"):
+            say(f"'{name}' already has the version in {source}. Nothing to do.")
+            save_state(folder, state)
+            return
+        say(f"This puts {source}\non '{name}'. Your settings and the unlock stay as they are. It won't answer for about 5 minutes.")
+        confirm("Update it now?")
+        dev = copy_with_retries(rig, dev, state, source, files)
+    dev, up = restart_and_wait(rig, dev, state)
+    if not dev:
+        raise Stop("It hasn't come back over Wi-Fi or USB. Give it a few minutes and run the same command again: it checks the update "
+                   "and puts the old version back if it has to.")
+    if not up:
+        show_hassmic_log(rig, dev)
+        back = go_back(rig, dev, state)
+        raise Stop("The new version didn't start. Its log is above.\n" + ("The old one is back and running." if back else
+                   "The old one was put back but isn't running yet. Give it a few minutes and run this again.")
+                   + f"\nPlease run this with --report and open an issue: {ISSUES}")
+    rig.shell(dev, f"rm -rf {S}.old")
+    save_state(folder, state)
+    say("Updated, and hassmic is running.")
 
 
 def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
@@ -920,6 +1032,8 @@ def main(argv=None):
     parser.add_argument("--name", default="echo", help="your name for this Echo; use a new one for each (default: echo)")
     parser.add_argument("--installer", help="path to echo-mt8167-installer.zip (default: newest in Downloads)")
     parser.add_argument("--allow-untested-installer", action="store_true")
+    parser.add_argument("--update", action="store_true", help="put a newer hassmic-crumpet.zip on a finished Echo, over Wi-Fi")
+    parser.add_argument("--ip", help="with --update: the Echo's address, if it has changed")
     parser.add_argument("--report", action="store_true", help="write a log that's safe to share")
     parser.add_argument("--status", action="store_true", help="show how far this Echo has got")
     args = parser.parse_args(argv)
@@ -928,6 +1042,8 @@ def main(argv=None):
             raise Stop(f"Python 3.10 or newer is needed: echo-mt8167-installer doesn't start with older ones. This is {sys.version.split()[0]}.")
         if args.report:
             report(args.name)
+        elif args.update:
+            update(args.name, args.ip)
         elif args.status:
             done = load_state(Path.home() / "crumpet-setups" / args.name)["done"]
             for step in STEPS:
