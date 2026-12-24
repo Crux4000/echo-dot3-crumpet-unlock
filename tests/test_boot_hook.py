@@ -3,8 +3,10 @@
     CRUMPET_INSTALLER=/path/to/unpacked/release python3 -m unittest tests.test_boot_hook
 Skipped without it: the installer isn't part of this repo.
 """
+import contextlib
 import importlib.util
 import io
+import json
 import os
 import sys
 import tempfile
@@ -87,6 +89,69 @@ class RealInstaller(unittest.TestCase):
                     tool.build_root_adb_boot_image()
         finally:
             tool.build_root_adb_boot_image = plain
+
+
+    def test_their_failures_are_judged_right(self):
+        """Their real install code, failing at different points on their pretend Echo, against our reading of what's left."""
+        spec = importlib.util.spec_from_file_location("crumpet_setup", ROOT / "crumpet-setup.py")
+        cs = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cs)
+        tool, real = self.up.root_adb, self.up.root_adb.install_live
+        chain = tool.install_bootchain
+
+        class Judged(Exception):
+            pass
+
+        def attempt(fail_chain=None, chain_stuck=False, fail_boot=False, preflight=False, slot="a"):
+            def bootchain(args):
+                if preflight:
+                    raise ValueError("preflight rejected")
+                args.work.mkdir()
+                flash = {n: "old" for n in range(7)}
+
+                def event(kind, **values):
+                    with (args.work / "events.jsonl").open("a") as log:
+                        log.write(json.dumps(dict(event=kind, **values)) + "\n")
+
+                def write(item, kind):
+                    if (kind, item["name"]) == ("new", fail_chain) or (chain_stuck and kind == "old" and item["name"] == 0):
+                        raise RuntimeError("USB dropped")
+                    flash[item["name"]] = kind
+                chain.apply_regions([dict(name=n, new="new", old="old") for n in flash], write, lambda i: flash[i["name"]],
+                                    event, on_before_write=args.on_before_write)
+                event("install-complete")
+
+            def blocks(_sess, _helper, dev, old, *_rest, **_kw):
+                if old is not None and fail_boot:
+                    raise RuntimeError("USB dropped")
+                if old is None and chain_stuck and dev.endswith("mtd0"):
+                    raise RuntimeError("still dropped")
+
+            def judge(args):
+                args.slot = args.expect_target_slot = slot                 # slot A is the one running
+                with mock.patch.object(chain, "install", bootchain), mock.patch.object(tool, "_write_mtd_blocks", blocks):
+                    code, last = 0, ""
+                    try:
+                        real(args)
+                    except RuntimeError as error:
+                        code, last = 1, f"Traceback:\nRuntimeError: {error}\n"
+                raise Judged(cs.install_outcome(args.work, last, True), code)
+
+            case = self.up.TestRootAdbBuilder("test_preflight_bootchain_rejection_triggers_zero_rollback_writes")
+            case.setUpClass()
+            case.setUp()
+            with mock.patch.object(tool, "install_live", judge), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(Judged) as caught:
+                    getattr(case, case._testMethodName)()
+            return caught.exception.args
+
+        self.assertEqual(attempt(), ("installed", 0))
+        self.assertEqual(attempt(preflight=True), ("untouched", 1))
+        self.assertEqual(attempt(slot="b"), ("restored", 1))                # their pretend Echo refuses to switch slots
+        self.assertEqual(attempt(fail_chain=0), ("restored", 1))
+        self.assertEqual(attempt(fail_chain=4), ("restored", 1))
+        self.assertEqual(attempt(fail_boot=True), ("restored", 1))
+        self.assertEqual(attempt(fail_chain=4, chain_stuck=True), ("unknown", 1))
 
 
 if __name__ == "__main__":

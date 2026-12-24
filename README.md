@@ -27,7 +27,8 @@ Afterwards, good or bad:
 1. Run `python3 crumpet-setup.py --name <yours> --report`. It makes a log with your serial, Wi-Fi and addresses removed.
 2. Read it through, then attach it to a **Test report** issue.
 
-**If step 5 fails, leave the Echo powered and don't run it again.** Open the issue first.
+**If step 5 fails, do what it says on screen.** If that's **DO NOT UNPLUG THE ECHO**, leave the Echo and the computer on and
+open the issue first. Never guess.
 
 ## How it works
 
@@ -74,6 +75,9 @@ before root, was left with no way back in.
 
 - **USB never shows up, or keeps dropping:** put a plain **USB 2.0 hub** between the PC and the Echo. The soldered wires can't
   always carry high-speed USB, and a cheap hub fixed it for one tester. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **Ctrl+C does nothing in step 5:** that's on purpose, because stopping halfway could kill the Echo. The install also carries
+  on if the window closes. Wait 20 minutes, then run the same command again and it tells you how it went.
+- **Keep the computer awake in step 5.** The setup tries to stop it sleeping, but closing a laptop's lid can still do it.
 - **The lights freeze at the end of step 5:** normal. The Echo is switching itself off. Wait for the setup to say it's done.
 - **Step 8 goes over USB, not Wi-Fi:** the PC has to be on the same network as the Echo. USB still works, it's just less
   reliable.

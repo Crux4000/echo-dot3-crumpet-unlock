@@ -2,11 +2,11 @@
 
 One `pvt` Echo has been through the whole setup with beta 1 and works in Home Assistant. No `mp-prq` Echo has done a full run yet.
 
-**New in beta 2**, mostly from the first tester's report (thanks @dzatoah). Tested against a simulated Echo, not a real one:
-- hassmic is copied over Wi-Fi when it can be, and starts again by itself if the connection drops
-- a block counter instead of dozens of identical lines while it writes
-- it tells you beforehand that the lights freezing is normal
-- USB 2.0 hub tip for Echos that don't show up over USB
+**New in beta 3: a safer install step. Please use this instead of beta 1 or 2.** Tested against a simulated Echo, not a real one:
+- Ctrl+C or closing the window can't cut the install short any more. Before, that could have left the Echo half written
+- it tries to keep the computer awake while it writes
+- if the install fails, it checks that every part it wrote was put back. If it can't be certain, it says **DO NOT UNPLUG**
+- needs Python 3.10 or newer, because echo-mt8167-installer doesn't start with 3.9
 
 1. Get this repo: **Source code (zip)** below, and unzip it.
 2. Download `hassmic-crumpet.zip` below. Leave it zipped, in Downloads.

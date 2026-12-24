@@ -14,12 +14,14 @@ folder private. MIT licence, no warranty. This can permanently brick your Echo.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import getpass
 import hashlib
 import json
 import os
 import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
@@ -48,6 +50,7 @@ BB = "/sbin/root-adb/busybox"
 WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
 STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
 HUB_TIP = "If USB keeps dropping or never shows up, try a plain USB 2.0 hub between the PC and the Echo."
+ISSUES = "https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues"
 UDEV = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", ATTR{idProduct}=="0c01", MODE="0666"'
 
 
@@ -88,7 +91,109 @@ def stamp():
     return f"{datetime.now():%Y%m%d-%H%M%S-%f}"
 
 
+# ---------------------------------------------------------------- the one step that must not be cut short
+
+@contextlib.contextmanager
+def no_interrupts():
+    """Ctrl+C and a closed window don't stop this script inside here. Yields a list that grows on each Ctrl+C."""
+    pressed, before = [], {}
+    # Only counted here: printing from a signal handler can itself fail
+    for name, action in (("SIGINT", lambda *_: pressed.append(1)), ("SIGHUP", signal.SIG_IGN)):
+        if hasattr(signal, name):
+            before[name] = signal.signal(getattr(signal, name), action)
+    try:
+        yield pressed
+    finally:
+        for name, action in before.items():
+            signal.signal(getattr(signal, name), action)
+
+
+def own_session():
+    """Popen options that put a program out of reach of this window's Ctrl+C and of the window closing."""
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {"start_new_session": True}
+
+
+def keep_awake(pid):
+    """Stop the computer sleeping for as long as `pid` runs. False if it can't. On Windows boot_hook.py does it."""
+    if os.name == "nt":
+        return True
+    if sys.platform == "darwin":
+        choices = [["caffeinate", "-i", "-s", "-w", str(pid)]]
+    else:
+        choices = [["systemd-inhibit", f"--what={what}", "--who=crumpet-setup", "--why=Writing to an Echo", "--mode=block",
+                    "tail", f"--pid={pid}", "-f", "/dev/null"] for what in ("sleep:idle:handle-lid-switch", "sleep:idle")]
+    for cmd in choices:
+        try:
+            helper = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                      start_new_session=True)
+        except OSError:
+            continue
+        try:
+            helper.wait(0.7)
+        except subprocess.TimeoutExpired:
+            return True
+    return False
+
+
+def read_events(path):
+    """Names of the events in one of the installer's logs. Raises ValueError if any line is damaged."""
+    if not path.is_file():
+        return set()
+    return {json.loads(line)["event"] for line in path.read_text(encoding="utf-8").splitlines() if line.strip()}
+
+
+def install_outcome(work, output, ended):
+    """What an install left behind: "installed", "untouched", "restored" or "unknown". Anything unclear is "unknown".
+
+    One verified rollback isn't enough: every part that may have been written needs its own, and the installer has to
+    say at the very end that it put everything back. `ended` is False when nobody saw the installer finish.
+    """
+    try:
+        main, chain = read_events(work / "events.jsonl"), read_events(work / "bootchain" / "events.jsonl")
+    except (OSError, ValueError, KeyError, TypeError):
+        return "unknown"
+    if "root-adb-complete" in main:
+        return "installed"
+    needed = set()
+    if "write" in chain:                                         # logged before each boot chain write
+        needed.add("rollback-bootchain-verified")
+    if chain & {"install-complete", "already-installed"}:        # boot_x is next, and isn't logged until it's done
+        needed.add("rollback-boot-verified")
+    if "slot-activated" in main:
+        needed.add("rollback-slot-verified")
+    if not needed:
+        clean = ended and work.is_dir() and not main & {"boot-verified", "rollback-boot-verified"}
+        return "untouched" if clean else "unknown"
+    last = (output.strip().splitlines() or [""])[-1]
+    if needed <= main and last.endswith("were restored.") and "ROLLBACK INCOMPLETE" not in output:
+        return "restored"
+    return "unknown"
+
+
 # ---------------------------------------------------------------- talking to the tools and the Echo
+
+class Screen:
+    """Shows a tool's output line by line. A window that has gone away is not an error."""
+
+    def __init__(self):
+        self.blocks = 0
+
+    def show(self, line):
+        with contextlib.suppress(OSError, ValueError):
+            if "block-scratch.bin" in line and "pushed" in line:
+                # The installer sends one of these per flash block. Show a counter; the log keeps every line.
+                self.blocks += 1
+                print(f"\r    writing and checking block {self.blocks} (often around 40)", end="", flush=True)
+                return
+            self.end()
+            print("    " + line.rstrip(), flush=True)
+
+    def end(self):
+        if self.blocks:
+            self.blocks = 0
+            with contextlib.suppress(OSError, ValueError):
+                print()
+
 
 class Rig:
     """Everything that touches the outside world, so the tests can replace it."""
@@ -127,26 +232,51 @@ class Rig:
         self.note("RUN " + " ".join(cmd))
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                                 cwd=self.installer)
-        lines, blocks = [], 0
+        lines, screen = [], Screen()
         for line in proc.stdout:
             lines.append(line)
-            if not show:
-                continue
-            if "block-scratch.bin" in line and "pushed" in line:
-                # The installer sends one of these per flash block. Show a counter; the log keeps every line.
-                blocks += 1
-                print(f"\r    writing and checking block {blocks} (often around 40)", end="", flush=True)
-                continue
-            if blocks:
-                print()
-                blocks = 0
-            print("    " + line.rstrip(), flush=True)
-        if blocks:
-            print()
+            if show:
+                screen.show(line)
+        screen.end()
         proc.stdout.close()
         code = proc.wait()
         self.note(("[output has serials or codes: not logged] " if private else "".join(lines)) + f"(exit {code})")
         return code, "".join(lines)
+
+    def run_apart(self, cmd, output):
+        """Run a command that must finish, whatever happens to this script or its window. Returns the exit code.
+
+        It writes to a file, not to a pipe: a pipe would break under it if this script went away.
+        """
+        self.note("RUN " + " ".join(map(str, cmd)))
+        with no_interrupts() as pressed:
+            with open(output, "wb") as sink:
+                proc = subprocess.Popen(list(map(str, cmd)), stdin=subprocess.DEVNULL, stdout=sink, stderr=subprocess.STDOUT,
+                                        cwd=self.installer, env={**os.environ, "PYTHONIOENCODING": "utf-8:backslashreplace"},
+                                        **own_session())
+            screen, told, rest = Screen(), 0, ""
+            if not keep_awake(proc.pid):
+                screen.show("Couldn't stop this computer going to sleep. Make sure it doesn't until this step is over.")
+            with open(output, encoding="utf-8", errors="replace") as stream:
+                while True:
+                    ended = proc.poll() is not None          # asked before reading, so the last lines aren't missed
+                    *lines, rest = (rest + stream.read()).split("\n")
+                    for line in lines + ([rest] if ended and rest else []):
+                        screen.show(line)
+                    if len(pressed) > told:
+                        told = len(pressed)
+                        screen.show("Ctrl+C is off during this step: stopping halfway could kill the Echo. Please wait.")
+                    if ended:
+                        break
+                    time.sleep(0.2)
+            screen.end()
+            with contextlib.suppress(OSError):
+                self.note(Path(output).read_text(encoding="utf-8", errors="replace") + f"(exit {proc.returncode})")
+            return proc.returncode
+
+    def root_install(self, output, *args):
+        """root_tool for the step that writes."""
+        return self.run_apart([self.python, "-u", HOOK, self.installer, ADDONS, *args], output)
 
     def tool(self, name, *args, show=False, private=False):
         """Run one of the installer's own tools; return (exit code, output)."""
@@ -496,18 +626,47 @@ This is the step that writes to flash: the boot chain, and boot_{state['target']
   - Backup: {state['backup']}
   - The installer undoes itself if a write fails. If it says ROLLBACK INCOMPLETE, keep the Echo powered.
   - It takes several minutes. At the end the Echo switches itself off, and its lights can freeze first. That's normal:
-    don't unplug anything until this says it's installed.""")
+    don't unplug anything until this says it's installed.
+  - On a laptop: plug it in and leave the lid open. Ctrl+C is switched off once this starts.""")
     confirm("Mains and USB both solid?", "WRITE")
     work = folder / f"install-{stamp()}"
     state["install_started"] = str(work)
     save_state(folder, state)
-    code, _ = rig.root_tool("--adb", rig.adb_path, "--serial", RECOVERY, "--work", work, "--adb-public-key", rig.key,
+    code = rig.root_install(install_log(work), "--adb", rig.adb_path, "--serial", RECOVERY, "--work", work, "--adb-public-key", rig.key,
                             "--donor-dir", rig.installer / "donor-cache", "--slot", state["target"], "--expect-active-slot",
-                            state["active"], "--expect-target-slot", state["target"], "--execute", "--yes", show=True)
-    events = (work / "events.jsonl").read_text() if (work / "events.jsonl").is_file() else ""
-    if code or "root-adb-complete" not in events:
-        raise Stop(f"The install did NOT finish. Leave the Echo powered and don't re-run yet.\nLogs: {work} and {rig.log}")
+                            state["active"], "--expect-target-slot", state["target"], "--execute", "--yes")
+    state["install_ended"] = True
+    save_state(folder, state)
+    settle_install(rig, folder, state)
     say("Installed, and every write read back OK.")
+
+
+def install_log(work):
+    return work.with_name(work.name + ".log")
+
+
+def settle_install(rig, folder, state):
+    """Work out what the last install left. Returns if it's installed, otherwise stops with what to do."""
+    work = Path(state["install_started"])
+    log = install_log(work)
+    output = log.read_text(encoding="utf-8", errors="replace") if log.is_file() else ""
+    outcome = install_outcome(work, output, state.get("install_ended", False))
+    rig.note(f"install outcome: {outcome}")
+    if outcome == "installed":
+        return
+    if outcome == "unknown":
+        raise Stop("DO NOT UNPLUG THE ECHO, and leave this computer on.\n"
+                   "The install didn't finish, and it isn't certain that everything was put back. While the Echo has power it can "
+                   "still be saved.\nIf the window was closed during the install, it may still be working: wait 20 minutes and run "
+                   f"the same command again.\nOtherwise run this again with --report and open an issue: {ISSUES}\n"
+                   f"Logs: {work} and {log}")
+    state.pop("install_started")
+    state.pop("install_ended", None)
+    save_state(folder, state)
+    if outcome == "untouched":
+        raise Stop(f"The install stopped before it wrote anything. The Echo is as it was, so it's OK to unplug.\nDetails: {log}")
+    raise Stop("The install failed, and everything it wrote was put back and read back OK. The Echo is as it was, so it's OK to "
+               f"unplug.\nPlease report it before you try again: run this with --report and open an issue: {ISSUES}\nDetails: {log}")
 
 
 def step_boot(rig, folder, state):
@@ -660,11 +819,12 @@ def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
         os.chmod(base, 0o700)
     state = load_state(folder)
     rig = rig or Rig(folder / "setup.log")
+    if "install" not in state["done"] and state.get("install_started"):
+        # The last run never saw how its install ended. The install carries on without it, so it may well have worked.
+        settle_install(rig, folder, state)
+        say("The earlier install did finish. Carrying on from there.")
+        finished(folder, state, "install")
     if "install" not in state["done"]:
-        if state.get("install_started"):
-            raise Stop("An earlier install was started and didn't report success. Don't write again blindly.\n"
-                       f"Read events.jsonl in {state['install_started']} first. Only if it shows the rollback finished, or that "
-                       f"nothing was written, delete the install_started line from {folder / 'state.json'} and run this again.")
         rig.installer, rig.details = get_installer(installer_zip, allow_untested, base)
         say(f"Using echo-mt8167-installer {rig.details['version']}.")
         preflight(rig, folder)
@@ -679,10 +839,15 @@ def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
             continue
         say(f"\n[{number}/{len(STEPS)}] {step}")
         globals()["step_" + step](rig, folder, state)
-        state["done"] = [s for s in STEPS if s in {*state["done"], step}]
-        if step == "install":
-            state.pop("install_started", None)
-        save_state(folder, state)
+        finished(folder, state, step)
+
+
+def finished(folder, state, step):
+    state["done"] = [s for s in STEPS if s in {*state["done"], step}]
+    if step == "install":
+        state.pop("install_started", None)
+        state.pop("install_ended", None)
+    save_state(folder, state)
 
 
 def redact(text, state):

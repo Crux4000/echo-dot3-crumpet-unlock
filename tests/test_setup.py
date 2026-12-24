@@ -4,9 +4,13 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import signal
 import struct
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -22,11 +26,21 @@ BODY = b"good bootloader"
 GOOD = struct.pack("<2I", 0x58881688, len(BODY)).ljust(512, b"\0") + BODY + b"\xff"
 
 
+def events(*names): return "".join(json.dumps(dict(event=n)) + "\n" for n in names)
+
+
+LAST = "Traceback:\nRuntimeError: Root-ADB installation failed (x). Original boot_b and slot B were restored.\n"
+HALF = (events("write-failed"), events("write", "rollback-verified"), LAST)        # one block put back, no word on the rest
+RESTORED = (events("write-failed", "rollback-bootchain-verified"), events("write", "rollback-verified"), LAST)
+UNTOUCHED = (events("plan-ready", "write-failed"), "", LAST)
+
+
 class FakeRig:
     def __init__(self, log):
         self.log, self.mode, self.build, self.board = log, "fastboot", cs.GOOD_LK, "crumpet"
         self.adb_path, self.calls, self.pushed, self.commands = "adb", [], [], []
         self.idme, self.install_ok, self.hassmic_up = IDME, True, True
+        self.failure, self.window_closed = HALF, False
         self.wifi = self.usb = True; self.joined = False; self.wifi_serial = USB; self.drops = 0; self.pushed_to = []
         self.lk = {"lk_a": GOOD, "lk_b": GOOD}
         self.key = self.bundle = self.installer = Path("x")
@@ -71,12 +85,22 @@ class FakeRig:
         if "--inspect-json" in args:
             return 0, json.dumps(dict(active_slot="b", target_slot="b", fingerprint="NS65751"))
         work = Path(args[args.index("--work") + 1]); work.mkdir()
-        if "--execute" in args and not self.install_ok:
-            return 1, "failed"
-        (work / "events.jsonl").write_text("root-adb-complete" if "--execute" in args else "plan-ready")
-        if "--execute" in args:
-            self.mode = "normal"
+        (work / "events.jsonl").write_text(events("plan-ready"))
         return 0, ""
+
+    def note(self, text): pass
+
+    def root_install(self, output, *args):
+        args = [str(a) for a in args]
+        self.calls.append(("root", args))
+        work = Path(args[args.index("--work") + 1]); (work / "bootchain").mkdir(parents=True)
+        main, chain, last = (events("root-adb-complete"), "", "") if self.install_ok else self.failure
+        (work / "events.jsonl").write_text(main); (work / "bootchain" / "events.jsonl").write_text(chain)
+        Path(output).write_text(last)
+        if self.window_closed:
+            raise KeyboardInterrupt
+        self.mode = "normal" if self.install_ok else self.mode
+        return 0 if self.install_ok else 1
 
     def shell(self, dev, cmd):
         if "ro.serialno" in cmd: return self.wifi_serial if dev == WIFI else USB
@@ -182,11 +206,34 @@ class Setup(unittest.TestCase):
 
     def test_failed_install_blocks_a_blind_retry(self):
         self.rig.install_ok = False
-        self.go("did NOT finish")
+        self.go("DO NOT UNPLUG")
         self.rig.install_ok = True
         for self.rig.mode in ("recovery", "fastboot"):
-            self.go("blindly")
+            self.go("DO NOT UNPLUG")
         self.assertEqual(len(self.rig.writes()), 1)
+
+    def test_install_that_was_fully_undone_may_be_tried_again(self):
+        for self.rig.failure, says in ((RESTORED, "put back and read back OK"), (UNTOUCHED, "before it wrote anything")):
+            self.rig.install_ok = False
+            self.go(says)
+            self.assertNotIn("install_started", cs.load_state(self.base / "e"))
+        self.rig.install_ok = True
+        self.go()
+        self.assertEqual(len(self.rig.writes()), 3)
+
+    def test_window_closed_during_the_install(self):
+        self.rig.window_closed = True
+        with self.assertRaises(KeyboardInterrupt):
+            cs.run("e", rig=self.rig, base=self.base)
+        self.rig.mode, self.rig.window_closed = "normal", False        # the install carried on, and worked
+        self.go()
+        self.assertEqual(len(self.rig.writes()), 1)
+        self.rig = FakeRig(self.base / "log")
+        self.rig.install_ok, self.rig.window_closed, self.rig.failure = False, True, UNTOUCHED
+        with self.assertRaises(KeyboardInterrupt):
+            cs.run("f", rig=self.rig, base=self.base)
+        with self.assertRaisesRegex(cs.Stop, "DO NOT UNPLUG"):         # nothing written yet, but it may still be going
+            cs.run("f", rig=self.rig, base=self.base)
 
     def test_other_echo_or_damaged_backup_never_writes(self):
         real = cs.step_plan
@@ -212,6 +259,106 @@ class Setup(unittest.TestCase):
         self.rig.hassmic_up = True
         self.go()
         self.assertEqual(len(self.rig.writes()), 1)
+
+
+class Outcome(unittest.TestCase):
+    def outcome(self, main, chain="", last=LAST, ended=True):
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp); (work / "bootchain").mkdir()
+            (work / "events.jsonl").write_text(main); (work / "bootchain" / "events.jsonl").write_text(chain)
+            return cs.install_outcome(work, last, ended)
+
+    def test_only_certain_when_everything_written_was_put_back(self):
+        chain_back, boot_back = "rollback-bootchain-verified", "rollback-boot-verified"
+        both = events("write", "install-complete")
+        for expected, args in (
+                ("installed", (events("root-adb-complete"), both, "")),
+                ("restored", (events(chain_back), events("write"))),
+                ("restored", (events(chain_back, boot_back), both)),
+                ("restored", (events(boot_back), events("already-installed"))),
+                ("unknown", (events(chain_back), both)),                              # boot_x has no word
+                ("unknown", (events(boot_back), both)),                               # the boot chain has no word
+                ("unknown", (events(chain_back, boot_back, "slot-activated"), both)),
+                ("unknown", (events(), events("write", "rollback-verified", "rollback-verified"))),
+                ("unknown", (events(chain_back), events("write"), "")),               # killed before its last line
+                ("unknown", (events(chain_back), events("write"), "(slot: ROLLBACK INCOMPLETE) x were restored.")),
+                ("unknown", (events(chain_back), events("write") + '{"event": "wri')),
+                ("untouched", (events("plan-ready"), events("plan-ready"))),
+                ("unknown", (events("plan-ready"), "", LAST, False))):
+            with self.subTest(args):
+                self.assertEqual(self.outcome(*args), expected)
+        self.assertEqual(cs.install_outcome(Path("/no/such/place"), "", True), "unknown")
+
+
+STEADY = "import sys, time\nfor n in range(8): print('line', n, flush=True); time.sleep(.25)\nopen(sys.argv[1], 'w').write('whole')"
+PARENT = """
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("cs", sys.argv[1]); cs = importlib.util.module_from_spec(spec); spec.loader.exec_module(cs)
+rig = cs.Rig.__new__(cs.Rig); rig.log = sys.argv[2] + "/log"; rig.installer = sys.argv[2]
+print("exit", rig.run_apart([sys.executable, "-c", sys.argv[3], sys.argv[2] + "/done"], sys.argv[2] + "/out"), flush=True)
+"""
+
+
+class RealProcesses(unittest.TestCase):
+    def start(self, temp):
+        proc = subprocess.Popen([sys.executable, "-c", PARENT, str(ROOT / "crumpet-setup.py"), temp, STEADY],
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, **cs.own_session())
+        out = Path(temp) / "out"
+        for _ in range(200):
+            if out.is_file() and "line 1" in out.read_text(): return proc
+            time.sleep(.05)
+        proc.kill(); self.fail(proc.communicate()[0])
+
+    def wait_for(self, path):
+        for _ in range(200):
+            if path.is_file() and path.read_text(): return path.read_text()
+            time.sleep(.05)
+
+    def test_it_runs_and_reports_the_exit_code(self):
+        with tempfile.TemporaryDirectory() as temp:
+            text = self.start(temp).communicate(timeout=30)[0]
+            self.assertIn("line 7", text); self.assertIn("exit 0", text)
+            self.assertIn("line 7", (Path(temp) / "log").read_text())
+
+    @unittest.skipIf(os.name == "nt", "needs POSIX signals")
+    def test_ctrl_c_and_hangup_dont_stop_it(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = self.start(temp)
+            for sent in (signal.SIGINT, signal.SIGINT, signal.SIGHUP): os.killpg(proc.pid, sent); time.sleep(.1)
+            text = proc.communicate(timeout=30)[0]
+            self.assertIn("Ctrl+C is off", text); self.assertIn("exit 0", text)
+            self.assertEqual((Path(temp) / "done").read_text(), "whole")
+
+    def test_the_install_outlives_this_script(self):
+        with tempfile.TemporaryDirectory() as temp:
+            proc = self.start(temp)
+            proc.kill() if os.name == "nt" else os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(); proc.stdout.close()
+            self.assertFalse((Path(temp) / "done").exists())
+            self.assertEqual(self.wait_for(Path(temp) / "done"), "whole")
+            time.sleep(.5)
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux only")
+    def test_staying_awake_lasts_as_long_as_the_install(self):
+        with tempfile.TemporaryDirectory() as temp:
+            fake = Path(temp) / "systemd-inhibit"
+            fake.write_text(f"#!/bin/sh\necho $$ $1 >> {temp}/used\n[ $1 = --what=sleep:idle ] || exit 1\nshift 4\nexec \"$@\"\n")
+            fake.chmod(0o755)
+            job = subprocess.Popen([sys.executable, "-c", "input()"], stdin=subprocess.PIPE)
+            with mock.patch.dict(os.environ, PATH=temp + os.pathsep + os.environ["PATH"]):
+                self.assertTrue(cs.keep_awake(job.pid))              # the lid lock was refused, so it asked for less
+            helper = int((Path(temp) / "used").read_text().split()[-2])
+            os.kill(helper, 0)
+            job.communicate(b"\n")
+            self.assertEqual(os.waitpid(helper, 0)[1], 0)
+            with mock.patch.dict(os.environ, PATH=temp + "/nothing"):
+                self.assertFalse(cs.keep_awake(os.getpid()))
+
+    def test_ctrl_c_works_again_afterwards(self):
+        before = signal.getsignal(signal.SIGINT)
+        with cs.no_interrupts():
+            self.assertNotEqual(signal.getsignal(signal.SIGINT), before)
+        self.assertEqual(signal.getsignal(signal.SIGINT), before)
 
 
 class Pieces(unittest.TestCase):

@@ -119,6 +119,11 @@ def main() -> None:
     sys.path.insert(0, str(installer / "tools"))
     import patch_fireos_root_adb as tool
     attach(tool, addons)
+    if sys.platform == "win32" and "--execute" in sys.argv:
+        import ctypes
+        # ES_CONTINUOUS | ES_SYSTEM_REQUIRED: Windows stays awake until this process ends
+        if not ctypes.windll.kernel32.SetThreadExecutionState(0x80000001):
+            print("Couldn't stop this computer going to sleep. Make sure it doesn't until this step is over.", flush=True)
     sys.argv = [str(installer / "tools" / "patch_fireos_root_adb.py"), *sys.argv[3:]]
     tool.main()
 
