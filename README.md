@@ -3,7 +3,20 @@
 [![Support on Ko-fi](https://img.shields.io/badge/Ko--fi-Buy%20me%20a%20coffee-FF5E5B?logo=ko-fi&logoColor=white)](https://ko-fi.com/crux40000)
 
 One guided command that turns an **Amazon Echo Dot 3rd Gen Refresh** (`crumpet`, model **C78MP8**) into a local Home
-Assistant voice satellite. It keeps Amazon's microphones and "Alexa" wake word, and replaces the Alexa part with yours.
+Assistant voice satellite.
+
+**This is the glue between two other projects**, which do the heavy lifting:
+
+- **The unlock:** [echo-mt8167-installer](https://github.com/Devily0204/echo-mt8167-installer) by Devily0204. You download it
+  separately.
+- **The satellite software:** hassmic, from [echo-dot-assist](https://github.com/Gamer92000/echo-dot-assist) by Gamer92000
+  (Julian Imhof), built here for this model.
+
+This repo adds the guided setup, the checks and backup around it, and the parts this model needed.
+
+**What you end up with:** Amazon's Fire OS stays, with its microphone processing and "Alexa" wake word engine. Alexa itself is
+replaced by your Home Assistant, and echo-dot-assist's firewall keeps Amazon's software on your local network. If you'd rather
+replace Fire OS completely, [TECHO5](https://github.com/HuskerMinion/techo5-dot) supports this model too.
 
 You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared to lose.
 
