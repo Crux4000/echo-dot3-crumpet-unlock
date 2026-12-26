@@ -630,8 +630,14 @@ v1.0.4 looks in both: download it from {INSTALLER_PAGE}
 and run this again. The Echo still works as normal.""")
     common = ["--adb", rig.adb_path, "--serial", RECOVERY]
     cache = rig.installer / "donor-cache"
-    if rig.tool("install_bootchain.py", *common, "--work", folder / f"plan-bootchain-{stamp()}", "--donor-dir", cache,
-                "--ensure", "--dummy-meid")[0]:
+    code, out = rig.tool("install_bootchain.py", *common, "--work", folder / f"plan-bootchain-{stamp()}", "--donor-dir", cache,
+                         "--ensure", "--dummy-meid")
+    if code and "requires the qualified stock preloader" in out:
+        raise Stop("This Echo's preloader (the first code it runs) isn't one the installer knows, so it can't be unlocked yet.\n"
+                   "Nothing was written, and the Echo still works as normal. Only echo-mt8167-installer can add it: run its own "
+                   "backup (Mode 0),\nwhich lists the parts it doesn't know, and report those at\n"
+                   "  https://github.com/Devily0204/echo-mt8167-installer/issues")
+    if code:
         raise Stop(f"The boot chain dry run failed. Nothing was written. Details: {rig.log}")
     code, out = rig.root_tool(*common, "--inspect-json")
     try:
@@ -953,8 +959,7 @@ def update(name, ip=None, rig=None, base=None):
 
 
 def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
-    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
-        raise Stop("--name can only use letters, numbers, - and _")
+    good_name(name)
     base = base or Path.home() / "crumpet-setups"
     folder = base / name
     folder.mkdir(parents=True, exist_ok=True)
@@ -1027,9 +1032,38 @@ def report(name, base=None):
         "Post only that file. Never post the backup or the rest of that folder.")
 
 
+def good_name(name):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", name):
+        raise Stop("An Echo's name can only use letters, numbers, - and _ (no spaces).")
+    return name
+
+
+def pick_name(setting_up, base=None):
+    """Which Echo is meant when no --name was given, as when Setup-Windows.bat is double-clicked."""
+    base = base or Path.home() / "crumpet-setups"
+    done = {p.parent.name: load_state(p.parent)["done"] for p in sorted(base.glob("*/state.json"))}
+    if not setting_up:
+        if len(done) > 1:
+            raise Stop("Which Echo? Add --name and one of: " + ", ".join(done))
+        return next(iter(done), "echo")
+    part_way = [name for name, steps in done.items() if "done" not in steps]
+    if len(part_way) > 1:
+        raise Stop("More than one Echo is part way through. Add --name and one of: " + ", ".join(part_way))
+    if part_way:
+        say(f"Carrying on with '{part_way[0]}'. For a different Echo, press Ctrl+C now and add --name and a new name.")
+        return part_way[0]
+    if done:
+        say("Finished already: " + ", ".join(done) + ".\nSetting up another Echo? Give it a new name, so the two don't get mixed up.")
+        name = ask("Name for the new Echo, such as kitchen: ")
+        if name.lower() in {known.lower() for known in done}:
+            raise Stop(f"'{name}' is already finished. Run this again and pick a name you haven't used.")
+        return good_name(name)
+    return good_name(ask("Name for this Echo, such as kitchen (Enter = echo): ") or "echo")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--name", default="echo", help="your name for this Echo; use a new one for each (default: echo)")
+    parser.add_argument("--name", help="your name for this Echo; use a new one for each (it asks if you leave this out)")
     parser.add_argument("--installer", help="path to echo-mt8167-installer.zip (default: newest in Downloads)")
     parser.add_argument("--allow-untested-installer", action="store_true")
     parser.add_argument("--update", action="store_true", help="put a newer hassmic-crumpet.zip on a finished Echo, over Wi-Fi")
@@ -1040,6 +1074,9 @@ def main(argv=None):
     try:
         if sys.version_info < (3, 10):
             raise Stop(f"Python 3.10 or newer is needed: echo-mt8167-installer doesn't start with older ones. This is {sys.version.split()[0]}.")
+        if args.name is None:
+            args.name = pick_name(not (args.report or args.update or args.status))
+        good_name(args.name)
         if args.report:
             report(args.name)
         elif args.update:

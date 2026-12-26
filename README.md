@@ -25,10 +25,11 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: early test version.** Two people have run the whole setup on a real Echo
-> ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1)): **@dzatoah** on a `pvt` board with beta 1, working
-> in Home Assistant, and **@thalele** on an `mp-prq` board with beta 3, still being tried out in Home Assistant. Both used
-> installer v1.0.3. **Support for v1.0.4 and older bootloaders is new, and has only been tested against a simulated Echo.**
+> **Status: early test version.** Four people have reported finishing the setup on a real Echo, on both `pvt` and
+> `mp-prq` boards, from Linux and from Windows. Three of them say it's running in Home Assistant
+> ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues?q=is%3Aissue)). Thanks **@dzatoah**, **@thalele**,
+> **@BA0707** and **@MadKezza**. **Nobody has reported one with an older bootloader yet**: that part, and `--update`, have only
+> been tested against a simulated Echo.
 
 ## Testers wanted
 
@@ -70,11 +71,14 @@ If it stops, fix what it says and run the same command again. It picks up where 
    - `echo-mt8167-installer.zip` **v1.0.4** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
    - `hassmic-crumpet.zip` from [this repo's Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases).
 3. **Install `adb`.** Ubuntu/Debian: `sudo apt install adb python3-venv`. Windows: Android platform-tools, on your PATH, plus
-   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Windows is untested; Linux is the safer choice.
+   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). One person has done it from Windows; Linux has had more use.
 4. **Run it.**
    - Linux: `./setup.sh --name kitchen`
-   - Windows: double-click `Setup-Windows.bat`
-5. **Follow the prompts.** Use a different `--name` for each Echo.
+   - Windows: double-click `Setup-Windows.bat`. It asks for the Echo's name.
+5. **Follow the prompts.** If it stops, run it the same way again and it carries on.
+
+**Doing another Echo?** Run it again and give the new one its own name. That's how the setup tells them apart. It's only used
+on your computer: Home Assistant gives each Echo a different name by itself.
 
 ## Which bootloaders work
 

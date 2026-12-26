@@ -48,6 +48,7 @@ class FakeRig:
         self.adb_path, self.calls, self.pushed, self.commands = "adb", [], [], []
         self.idme, self.install_ok, self.hassmic_up = IDME, True, True
         self.failure, self.window_closed, self.half_built = HALF, False, False
+        self.odd_preloader = False
         self.wifi = self.usb = True; self.joined = False; self.wifi_serial = USB; self.drops = 0; self.pushed_to = []
         self.lk = {"lk_a": GOOD, "lk_b": GOOD}
         self.key = self.bundle = self.installer = Path("x")
@@ -77,6 +78,8 @@ class FakeRig:
             return 0, json.dumps(dict(board=self.board, fastboot=dict(lk_build_desc=self.build)))
         if name == "build_echo_fastboot.py":
             out = Path(args[args.index("--output") + 1]); out.write_text("bundle"); out.with_suffix(".json").write_text("{}")
+        if name == "install_bootchain.py" and self.odd_preloader:
+            return 1, "ValueError: installation requires the qualified stock preloader and TEE1"
         if name == "device_data.py" and self.half_built:
             return 1, ""
         if name == "run_echo_fastboot.py":
@@ -187,6 +190,11 @@ class Setup(unittest.TestCase):
             self.go()
             self.assertEqual(len(self.rig.writes()), 1)
             (self.base / "e" / "state.json").unlink()
+
+    def test_unknown_preloader_is_named(self):
+        self.rig.odd_preloader = True
+        self.go("preloader .* isn't one the installer knows")
+        self.assertFalse(self.rig.writes())
 
     def test_unknown_bootloader_in_both_slots(self):
         self.version, self.rig.lk = "v1.0.4", {"lk_a": b"x", "lk_b": b"y"}
@@ -530,6 +538,36 @@ class Update(unittest.TestCase):
         cs.save_state(self.base / "e", dict(done=["fastboot"])); self.go("hasn't finished")
         self.source = None
         self.assertEqual((self.version(), self.boots), ("old", 0))
+
+
+class Names(unittest.TestCase):
+    def pick(self, echos, answer=None, setting_up=True):
+        with tempfile.TemporaryDirectory() as temp:
+            for name, steps in echos.items():
+                (Path(temp) / name).mkdir(); cs.save_state(Path(temp) / name, dict(done=list(steps)))
+            asked = []
+            with mock.patch.object(cs, "ask", lambda t: asked.append(t) or answer), mock.patch.object(cs, "say"):
+                return cs.pick_name(setting_up, Path(temp)), len(asked)
+
+    def test_it_asks_only_when_it_has_to(self):
+        whole, part = cs.STEPS, cs.STEPS[:2]
+        for expected, args in ((("kitchen", 1), ({}, "kitchen")), (("echo", 1), ({}, "")),
+                               (("shed", 1), ({"echo": whole}, "shed")),                      # a second Echo
+                               (("echo", 0), ({"echo": part},)), (("shed", 0), ({"echo": whole, "shed": part},)),
+                               (("shed", 0), ({"shed": whole}, None, False)), (("echo", 0), ({}, None, False))):
+            with self.subTest(args):
+                self.assertEqual(self.pick(*args), expected)
+        for says, args in (("already finished", ({"echo": whole}, "Echo")), ("no spaces", ({"echo": whole}, "")),
+                           ("no spaces", ({}, "my shed")), ("no spaces", ({}, "../x")), ("Which Echo", ({"a": whole, "b": whole}, None, False)),
+                           ("part way", ({"a": part, "b": part},))):
+            with self.subTest(args), self.assertRaisesRegex(cs.Stop, says):
+                self.pick(*args)
+
+    def test_a_name_that_leaves_the_folder_is_refused_everywhere(self):
+        for option in ("--status", "--report", "--update"):
+            with contextlib.redirect_stdout(io.StringIO()) as screen:
+                self.assertEqual(cs.main([option, "--name", "../../x"]), 1)
+            self.assertIn("can only use", screen.getvalue())
 
 
 class Pieces(unittest.TestCase):

@@ -1,9 +1,12 @@
 **Early test version. It can permanently brick your Echo**, so only use one you can afford to lose.
 
-Two people have run the whole setup on a real Echo: one `pvt` board (beta 1) and one `mp-prq` board (beta 3).
+Four people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows.
 
-**New in beta 5: updates over Wi-Fi.** Run the setup with `--update` to put a newer hassmic on a finished Echo, with no USB.
-If the new version doesn't start, the old one is put back. Not tried on a real Echo yet.
+**New in beta 5.** Tested against a simulated Echo, not a real one:
+- it asks for a name, so a second Echo doesn't get mixed up with the first (thanks @MadKezza)
+- updates over Wi-Fi: run it with `--update` to put a newer hassmic on a finished Echo, with no USB. If the new version doesn't
+  start, the old one is put back
+- a clear message when an Echo's preloader isn't one the installer knows
 
 **From beta 4: older bootloaders.** Tested against a simulated Echo, not a real one:
 - works with echo-mt8167-installer v1.0.4 (v1.0.3 still works)
