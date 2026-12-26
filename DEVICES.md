@@ -10,7 +10,7 @@ has no recovery path on these units.
 
 | Variant | Status | IDME container offset | Speaker amp (DTB node) | Notes |
 |---|---|---|---|---|
-| `mp-prq` | ✅ reference unit | `0x1C0000` | `tas5770@34` (i2c-2 `0x34`) | The unit this guide was written on |
+| `mp-prq` | ✅ reference unit, full runs reported ([#1](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1), [#5](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/5)) | `0x1C0000` | `tas5770@34` (i2c-2 `0x34`) | The unit this guide was written on |
 | `pvt` | ✅ one full run reported ([#1](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/1)) | `0x180000` | `tas2770@44` (i2c-2 `0x44`) | Shares preloader / TEE1 / LK byte-for-byte with `mp-prq`; differs only above the unlock |
 | anything else | ⛔ refused | — | — | Needs a device report before it's added |
 

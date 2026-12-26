@@ -30,6 +30,7 @@ import tempfile
 import time
 import venv
 import zipfile
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -59,6 +60,10 @@ MUST_HAVE = {"brhgptpl_0", "lk_a", "lk_b", "tee1", "boot_a", "boot_b", "idme_nan
 H = "/data/local/hassmic"
 S = H + "/sys"
 BB = "/sbin/root-adb/busybox"
+PRYON = "/system/lib/libpryon.so"              # Amazon's wake word library
+# What the normal hassmic build needs from it to notice whispering. NS6548's doesn't have these, so hassmic can't start there.
+WHISPER = ("backlogWait", "createWhisperDetector", "deleteWhisperDetector", "loadWhisperModelset", "pushAudioEvent",
+           "pushEndOfUtterance", "pushSessionEnd", "setEventHandler", "setLogEventHandler")
 WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
 STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
 HUB_TIP = "If USB keeps dropping or never shows up, try a plain USB 2.0 hub between the PC and the Echo."
@@ -225,21 +230,36 @@ class Rig:
             stream.write(f"{datetime.now():%Y-%m-%d %H:%M:%S} {text}\n")
 
     def prepare_python(self):
-        """A private Python environment for the installer's two libraries."""
+        """A private Python environment for the installer's libraries."""
         place = Path.home() / "crumpet-setups" / ".venv"
         self.python = str(place / ("Scripts/python.exe" if os.name == "nt" else "bin/python"))
-        check = [self.python, "-c", "import usb.core, keystone"]
-        if Path(self.python).is_file() and subprocess.run(check, capture_output=True).returncode == 0:
+        # Windows has no libusb of its own, and pyusb sees no Echo without one. libusb-package brings the DLL.
+        windows = os.name == "nt"
+        needs = ["pyusb", "keystone-engine"] + ["libusb-package"] * windows
+        check = [self.python, "-c", "import usb.core, keystone" + ("; import libusb_package as p; print(p.get_library_path())" if windows else "")]
+
+        def ready():
+            done = subprocess.run(check, capture_output=True, text=True) if Path(self.python).is_file() else None
+            if done is None or done.returncode:
+                return False
+            if windows:                                 # pyusb looks for the DLL along PATH
+                dll = Path(done.stdout.strip())
+                if not dll.is_file():
+                    return False
+                os.environ["PATH"] = str(dll.parent) + os.pathsep + os.environ.get("PATH", "")
+            return True
+
+        if ready():
             return
-        say("Setting up Python libraries (pyusb, keystone-engine), once only...")
+        say(f"Setting up Python libraries ({', '.join(needs)}), once only...")
         try:
             venv.EnvBuilder(with_pip=True, clear=True).create(place)
         except (subprocess.CalledProcessError, SystemExit):
             raise Stop("Couldn't make a Python environment. On Ubuntu/Debian: sudo apt install python3-venv")
-        done = subprocess.run([self.python, "-m", "pip", "install", "--quiet", "pyusb", "keystone-engine"],
+        done = subprocess.run([self.python, "-m", "pip", "install", "--quiet", *needs],
                               capture_output=True, text=True)
-        if done.returncode or subprocess.run(check, capture_output=True).returncode:
-            raise Stop("Couldn't install pyusb and keystone-engine:\n" + done.stderr[-800:])
+        if done.returncode or not ready():
+            raise Stop(f"Couldn't install {', '.join(needs)}:\n" + done.stderr[-800:])
 
     def _run(self, cmd, show, private):
         self.note("RUN " + " ".join(cmd))
@@ -352,6 +372,13 @@ def safe_extract(archive, folder):
     archive.extractall(folder)
 
 
+def edited_files(zip_path, folder):
+    """Files of the unpacked installer that no longer match the zip they came from."""
+    with zipfile.ZipFile(zip_path) as archive:
+        return [i.filename for i in archive.infolist() if not i.is_dir()
+                and not ((folder / i.filename).is_file() and zlib.crc32((folder / i.filename).read_bytes()) == i.CRC)]
+
+
 def get_installer(zip_path, allow_untested, base):
     """Check the user's download against the known list and unpack it. Returns (folder, details)."""
     zip_path = Path(zip_path).expanduser() if zip_path else newest("echo-mt8167-installer*.zip")
@@ -376,7 +403,7 @@ def get_installer(zip_path, allow_untested, base):
         (folder / "unpacked.ok").write_text(digest)
     if not (folder / "tools" / "patch_fireos_root_adb.py").is_file():
         raise Stop(f"{zip_path} isn't the echo-mt8167-installer release zip. Get the zip from the Releases page, not 'Source code'.")
-    return folder, details
+    return folder, {**details, "edited": edited_files(zip_path, folder)}
 
 
 def unpack_hassmic(zip_path, folder):
@@ -727,10 +754,22 @@ def wifi_ip(rig, dev):
     return found.group(1) if found else None
 
 
+def wifi_mac(rig, dev):
+    """The Echo's Wi-Fi address. Wi-Fi comes up a while after the rest of Fire OS, so this waits up to 2 minutes."""
+    for attempt in range(40):
+        found = re.fullmatch(r"(?:[0-9A-F]{2}:){5}[0-9A-F]{2}", rig.shell(dev, "cat /sys/class/net/wlan0/address").strip().upper())
+        if found and found.group() != "00:00:00:00:00:00":
+            return found.group()
+        if not attempt:
+            say("Waiting for the Echo's Wi-Fi to start...")
+        rig.sleep(3)
+    raise Stop("The Echo's Wi-Fi hasn't started. Leave it on for a few minutes and run this again.")
+
+
 def step_wifi(rig, folder, state):
     dev = need_usb(rig, state)
     state["ro_serial"] = rig.shell(dev, "getprop ro.serialno")
-    mac = rig.shell(dev, "cat /sys/class/net/wlan0/address").upper()
+    mac = wifi_mac(rig, dev)
     say(f"\nThe Echo's Wi-Fi address (MAC): {mac}\nAt your router: block that MAC from the INTERNET (not from your own network), and "
         "reserve it an IP.\nWithout the block, an Amazon update could undo all of this.")
     confirm("Is the block in place?")
@@ -807,6 +846,21 @@ def hassmic_files(source, temp):
     return [*files, (boot, "boot.sh")]
 
 
+def pick_build(rig, dev, files):
+    """Leave out whisper detection on a Fire OS that's too old for it. Without this hassmic can't even start there."""
+    plain = [f for f in files if f[1] == "hassmic-nowhisper"]
+    files = [f for f in files if f[1] != "hassmic-nowhisper"]
+    lacks = rig.shell(dev, f"if [ -f {PRYON} ]; then for s in {' '.join(WHISPER)}; do grep -q WhisperApi_$s {PRYON} || echo lacks $s; done; fi")
+    if "lacks " not in lacks:
+        return files
+    if not plain:
+        raise Stop("This Echo's Fire OS is too old for this hassmic-crumpet.zip, so it wouldn't start. Nothing was copied.\n"
+                   f"Download the newest one and run this again: {RELEASES}")
+    say("This Echo has an older Fire OS that can't detect whispering, so it gets the hassmic build without that. "
+        "Everything else is the same.")
+    return [(plain[0][0], name) if name == "hassmic" else (local, name) for local, name in files]
+
+
 def copy_with_retries(rig, dev, state, source, files, conf=None):
     for attempt in range(1, 4):
         say(f"Copying hassmic over {'Wi-Fi' if ':' in dev else 'USB'} ({source.name}, {len(files)} files)...")
@@ -870,7 +924,7 @@ def step_hassmic(rig, folder, state):
         raise Stop("hassmic-crumpet.zip has gone. Put it back in Downloads and run this again.")
     with tempfile.TemporaryDirectory() as temp:
         temp = Path(temp)
-        files, conf = hassmic_files(source, temp), temp / "hassmic.conf"
+        files, conf = pick_build(rig, dev, hassmic_files(source, temp)), temp / "hassmic.conf"
         conf.write_bytes(b"# Delete this file and reboot = stock Fire OS with Alexa.\n"
                          b"# ADB_WIFI=1: leave ADB over Wi-Fi open (your own network only, key required).\nADB_WIFI=1\n")
         dev = copy_with_retries(rig, dev, state, source, files, conf)
@@ -932,7 +986,7 @@ def update(name, ip=None, rig=None, base=None):
     if "No such" in rig.shell(dev, f"ls {S}/main.sh {H}/hassmic.conf /sbin/root-adb/hassmic.sh 2>&1"):
         raise Stop("hassmic isn't switched on on this Echo, so there's nothing to update.")
     with tempfile.TemporaryDirectory() as temp:
-        files = hassmic_files(source, Path(temp))
+        files = pick_build(rig, dev, hassmic_files(source, Path(temp)))
         there = dict(line.split(None, 1)[::-1] for line in rig.shell(dev, f"cd {S} && {BB} sha256sum *").splitlines()
                      if re.match(r"[0-9a-f]{64}\s", line))
         # device.conf gets a line added on the Echo, so it never matches
@@ -975,6 +1029,14 @@ def run(name, installer_zip=None, allow_untested=False, rig=None, base=None):
     if "install" not in state["done"]:
         rig.installer, rig.details = get_installer(installer_zip, allow_untested, base)
         say(f"Using echo-mt8167-installer {rig.details['version']}.")
+        state["installer_edited"] = rig.details.get("edited", [])
+        if state["installer_edited"]:
+            say(f"""
+WARNING: these files of the installer have been changed since it was unpacked:
+  {', '.join(state['installer_edited'][:10])}
+If that wasn't you, or you're not sure it's right, press Ctrl+C now and delete this folder. It's unpacked fresh next time:
+  {rig.installer}
+Its safety checks are there because a wrong write can kill the Echo.""")
         preflight(rig, folder)
         # The recovery lives in memory only. If it's gone the Echo may have booted, and changed: start over, new backup too.
         if in_recovery(rig):
@@ -1000,16 +1062,23 @@ def finished(folder, state, step):
 
 def redact(text, state):
     """Take out what identifies this Echo, this PC's user or their network."""
-    for value, label in ((state.get("serial"), "serial"), (state.get("ro_serial"), "serial"), (state.get("idme_sha256"), "echo-id"), (str(Path.home()), "home")):
+    home = str(Path.home())
+    # Windows paths also turn up with \\\\ (inside JSON) or / in them
+    for form in (home.replace("\\", "\\\\"), home.replace("\\", "/")):
+        text = re.sub(re.escape(form), "[home]", text, flags=re.I if os.name == "nt" else 0)
+    for value, label in ((state.get("serial"), "serial"), (state.get("ro_serial"), "serial"), (state.get("idme_sha256"), "echo-id"), (home, "home")):
         if value:
             text = text.replace(value, f"[{label}]")
     for pattern, label in (
+            (r"(?i)([a-z]:[\\/]+Users[\\/]+|/home/|/Users/)[^\\/\s\"']+", r"\1[user]"),
+            (r"(?i)\b[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\b", "[uuid]"),      # wpa_supplicant makes its from the MAC
             (r"(?<=set_network )(\d+ ssid ).*", r"\1[wifi name]"),
             (r"(?m)^(\s*(?:ssid|bssid|id_str|address|p2p_device_address)=).*", r"\1[hidden]"),
             (r"\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b", "[mac]"),
             (r"\b(?:[0-9A-Fa-f]{1,4}:){3,7}[0-9A-Fa-f]{0,4}\b", "[ipv6]"),
             (r"\b\d{1,3}(?:\.\d{1,3}){3}\b", "[ip]"),
-            (r"(?i)\b(serial(?:no)?|dsn|meid|unlock_code|otu_code|mac_addr)(\W{1,4})[\w-]{6,}", r"\1\2[hidden]"),
+            # not after our own [serial] label, and not on the next line: that hid harmless text
+            (r"(?i)(?<!\[)\b(serial(?:no)?|dsn|meid|unlock_code|otu_code|mac_addr)([^\w\n]{1,4})[\w-]{6,}", r"\1\2[hidden]"),
             (r"\bG[0-9A-Z]{13,19}\b", "[serial]")):
         text = re.sub(pattern, label, text)
     return text
@@ -1025,7 +1094,8 @@ def report(name, base=None):
         raise Stop(f"{log} is unusually big. Send a short part of it by hand instead.")
     head = (f"crumpet-setup report\nsystem: {sys.platform}, Python {sys.version.split()[0]}\n"
             f"steps done: {', '.join(state['done']) or 'none'}\nslots: active {state.get('active')}, target {state.get('target')}\n"
-            f"install left unfinished: {'yes' if state.get('install_started') else 'no'}\n\n")
+            f"install left unfinished: {'yes' if state.get('install_started') else 'no'}\n"
+            f"installer files changed by hand: {', '.join(state.get('installer_edited', [])) or 'none'}\n\n")
     out = folder / "report-safe-to-share.txt"
     out.write_text(head + redact(log.read_text(encoding="utf-8", errors="replace"), state), encoding="utf-8")
     say(f"Wrote {out}\nRead it through before you post it: look for your Wi-Fi name, serial number or real name.\n"

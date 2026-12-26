@@ -12,6 +12,7 @@ on:
     paths:
       - 'postroot/hassmic/**'
       - '.github/workflows/hassmic-crumpet.yml'
+      - 'crumpet-setup.py'
   workflow_dispatch:
 
 permissions:
@@ -56,7 +57,28 @@ jobs:
 
       - name: Build
         working-directory: eda
-        run: make -j"$(nproc)" DEVICE=crumpet STUBS=1 all
+        run: |
+          make -j"$(nproc)" DEVICE=crumpet STUBS=1 all
+          # A second hassmic without whisper detection: older Fire OS (NS6548) lacks WhisperApi_* in libpryon.so, and
+          # the normal one can't link there. crumpet-setup.py picks the right one for the Echo.
+          mv build/crumpet/hassmic hassmic-normal
+          make DEVICE=crumpet STUBS=1 WHISPER=src/hassmic/whisper_none.c build/crumpet/hassmic
+          mv build/crumpet/hassmic hassmic-nowhisper
+          mv hassmic-normal build/crumpet/hassmic
+          imports() { readelf --dyn-syms -W "$1" | awk '$7 == "UND" { print $8 }' | sort; }
+          imports build/crumpet/hassmic > normal.txt; imports hassmic-nowhisper > plain.txt
+          grep -q WhisperApi_ normal.txt
+          if grep WhisperApi_ plain.txt; then exit 1; fi
+          # ...and nothing else may differ
+          diff <(grep -v WhisperApi_ normal.txt) plain.txt
+          # what crumpet-setup.py looks for on the Echo is exactly what the normal build needs
+          diff <(grep WhisperApi_ normal.txt) <(python3 - <<'PY'
+          import re
+          text = open("../crumpet-setup.py", encoding="utf-8").read()
+          names = re.findall(r'"(\w+)"', re.search(r"^WHISPER = \((.*?)\)", text, re.S | re.M).group(1))
+          print("\n".join(sorted("WhisperApi_" + n for n in names)))
+          PY
+          )
 
       - name: Package
         working-directory: eda
@@ -65,6 +87,7 @@ jobs:
           mkdir -p $P/wakealign $P/system
           cp build/crumpet/hassmic build/crumpet/runas build/crumpet/plugrun build/crumpet/otatool \
              build/crumpet/mixcap build/crumpet/mixplay build/crumpet/pryon_test $P/
+          cp hassmic-nowhisper $P/
           cp devices/crumpet/device.conf $P/
           cp scripts/device/*.sh testdata/alexa_espeak.raw $P/
           cp wakealign/*.wa wakealign/*.was $P/wakealign/
@@ -79,7 +102,7 @@ jobs:
           TXT
           cp LICENSE $P/LICENSE-echo-dot-assist
           { echo "echo-dot-assist $EDA_COMMIT + echo-dot3-crumpet-unlock $GITHUB_SHA"; echo "built $(date -u +%FT%TZ)"; } > $P/BUILD-INFO
-          (cd $P && sha256sum hassmic runas plugrun otatool mixcap mixplay pryon_test > SHA256SUMS)
+          (cd $P && sha256sum hassmic hassmic-nowhisper runas plugrun otatool mixcap mixplay pryon_test > SHA256SUMS)
           ls -l $P
           file $P/hassmic
 

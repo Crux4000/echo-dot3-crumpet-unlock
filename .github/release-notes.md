@@ -1,8 +1,18 @@
 **Early test version. It can permanently brick your Echo**, so only use one you can afford to lose.
 
-Four people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows.
+Six people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows. One had an older
+bootloader.
 
-**New in beta 5.** Tested against a simulated Echo, not a real one:
+**New in beta 6.** Tested against a simulated Echo, not a real one. Thanks @damatter and @sylv for the reports behind these:
+- **older Fire OS:** checks whether the Echo can detect whispering, and installs a hassmic build without it if not. On NS6548 the
+  normal one crashed at start
+- **Windows:** installs the USB library that Fastboot needs by itself
+- waits for the Echo's Wi-Fi to start before showing its MAC address
+- warns you, and says so in the report, if the unpacked installer has been changed
+- **`--report` hides more:** Windows user names in every kind of path, and the Wi-Fi UUID. If you've already posted a report,
+  check it for `uuid=` lines and your user name
+
+**From beta 5.** Tested against a simulated Echo, not a real one:
 - it asks for a name, so a second Echo doesn't get mixed up with the first (thanks @MadKezza)
 - updates over Wi-Fi: run it with `--update` to put a newer hassmic on a finished Echo, with no USB. If the new version doesn't
   start, the old one is put back
@@ -13,7 +23,7 @@ Four people have reported finishing the setup on a real Echo, on both board type
 - four older bootloaders, and Echos with a different one in each slot, as one Amazon update can leave them
 - the recovery is built to match your Echo's own bootloader
 
-Older bootloaders come with older Fire OS versions, and this hassmic build hasn't been tried on those yet.
+Older bootloaders come with older Fire OS versions. The hassmic build for those hasn't been tried on a real Echo yet.
 
 1. Get this repo: **Source code (zip)** below, and unzip it.
 2. Download `hassmic-crumpet.zip` below. Leave it zipped, in Downloads.

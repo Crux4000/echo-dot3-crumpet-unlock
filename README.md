@@ -25,15 +25,16 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: early test version.** Four people have reported finishing the setup on a real Echo, on both `pvt` and
-> `mp-prq` boards, from Linux and from Windows. Three of them say it's running in Home Assistant
+> **Status: early test version.** Six people have reported finishing the setup on a real Echo, on both `pvt` and
+> `mp-prq` boards, from Linux and from Windows, and most say it's running in Home Assistant
 > ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues?q=is%3Aissue)). Thanks **@dzatoah**, **@thalele**,
-> **@BA0707** and **@MadKezza**. **Nobody has reported one with an older bootloader yet**: that part, and `--update`, have only
-> been tested against a simulated Echo.
+> **@BA0707**, **@MadKezza**, **@damatter** and **@sylv**. **One of them had an older bootloader** (April 2021,
+> [#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). `--update`, and hassmic on older Fire OS, have only been
+> tested against a simulated Echo.
 
 ## Testers wanted
 
-The best tests are Echos that are easy to replace, above all ones with an older bootloader or a mix of two. **Stop at step 5 if you're
+The best tests are Echos that are easy to replace, above all ones with an older bootloader or Fire OS, or a mix of two. **Stop at step 5 if you're
 unsure**: nothing before you type `WRITE` changes the Echo's software, and a report from there is
 still useful. (Starting the recovery can cause small housekeeping writes to the data area, as a normal boot does.)
 
@@ -71,7 +72,7 @@ If it stops, fix what it says and run the same command again. It picks up where 
    - `echo-mt8167-installer.zip` **v1.0.4** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
    - `hassmic-crumpet.zip` from [this repo's Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases).
 3. **Install `adb`.** Ubuntu/Debian: `sudo apt install adb python3-venv`. Windows: Android platform-tools, on your PATH, plus
-   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). One person has done it from Windows; Linux has had more use.
+   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Two people have done it from Windows; Linux has had more use.
 4. **Run it.**
    - Linux: `./setup.sh --name kitchen`
    - Windows: double-click `Setup-Windows.bat`. It asks for the Echo's name.
@@ -93,13 +94,19 @@ Step 1 tells you which one your Echo has.
 | `df24712-20210312_072713` | No | Yes |
 | A different one in each slot, as one Amazon update can leave it | Only if slot A has the 2023 one | If either slot has one from this list |
 
-- **Older bootloaders come with older Fire OS versions.** This repo's hassmic build hasn't been tried on those yet.
+- **Older bootloaders come with older Fire OS versions.** On NS6548 the unlock worked, but hassmic crashed at start: that
+  Fire OS has no whisper detection ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). The setup now checks for that
+  and installs a build without it. **That build hasn't been tried on a real Echo yet**, so please report how it goes.
 - **Something else?** Please open an issue with the build number. An Amazon update may move it to one that works, but can't be
   undone.
 - **Don't use `--no-button-fastboot`** to force it: an owner who did, and stopped before root, was left with no way back in.
 
 ## If something looks wrong
 
+- **Step 4 says no slot has a supported Fire OS version:** the installer doesn't know yours yet. Nothing was written. Attach
+  a `--report` to an issue at [echo-mt8167-installer](https://github.com/Devily0204/echo-mt8167-installer/issues), which is where it
+  has to be added. NS6562 and NS6564 aren't in v1.0.4 ([#5](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/5)).
+  Don't add it to the installer's files yourself: that check stops a patch being written to code nobody has looked at.
 - **USB never shows up, or keeps dropping:** put a plain **USB 2.0 hub** between the PC and the Echo. The soldered wires can't
   always carry high-speed USB, and a cheap hub fixed it for one tester. See [docs/HARDWARE.md](docs/HARDWARE.md).
 - **Ctrl+C does nothing in step 5:** that's on purpose, because stopping halfway could kill the Echo. The install also carries

@@ -49,6 +49,7 @@ class FakeRig:
         self.idme, self.install_ok, self.hassmic_up = IDME, True, True
         self.failure, self.window_closed, self.half_built = HALF, False, False
         self.odd_preloader = False
+        self.mac, self.lacks = ["aa:bb:cc:dd:ee:ff"], ""
         self.wifi = self.usb = True; self.joined = False; self.wifi_serial = USB; self.drops = 0; self.pushed_to = []
         self.lk = {"lk_a": GOOD, "lk_b": GOOD}
         self.key = self.bundle = self.installer = Path("x")
@@ -118,9 +119,11 @@ class FakeRig:
         return 0 if self.install_ok else 1
 
     def shell(self, dev, cmd):
+        self.commands.append(cmd)
+        if "libpryon" in cmd: return self.lacks
         if "ro.serialno" in cmd: return self.wifi_serial if dev == WIFI else USB
         for key, answer in (("/proc/mtd", 'mtd6: 00040000 00040000 "idme_nand"'), ("sha256sum /dev", self.idme + "  x"),
-                            ("ro.product.device", "crumpet"), ("wlan0/address", "aa:bb"), ("runas puffin", "uid=5100"),
+                            ("ro.product.device", "crumpet"), ("wlan0/address", self.mac.pop(0) if len(self.mac) > 1 else self.mac[0]), ("runas puffin", "uid=5100"),
                             ("DAEMON_GROUPS", "DAEMON_GROUPS=1"), ("stat -c %A", "drwxr-xr-x"),
                             ("65C5", ":65C5" if self.hassmic_up else ""), ("ifconfig", "inet addr:10.0.0.9")):
             if key in cmd:
@@ -228,6 +231,28 @@ class Setup(unittest.TestCase):
             vars(self.rig).update(change)
             cs.run("e" + str(len(change)) + next(iter(change)), rig=self.rig, base=self.base)
             self.assertEqual(set(self.rig.pushed_to), {USB})
+
+    def test_waits_for_wifi_before_showing_the_mac(self):
+        shown, late = [], "/system/bin/sh: cat: /sys/class/net/wlan0/address: No such file or directory"
+        with mock.patch.object(cs, "say", lambda text="": shown.append(text)):
+            self.rig.mac = [late, late, "00:00:00:00:00:00", "aa:bb:cc:dd:ee:ff"]
+            self.go()
+            self.assertIn("AA:BB:CC:DD:EE:FF", "".join(shown)); self.assertNotIn("NO SUCH", "".join(shown).upper())
+            self.rig = FakeRig(self.base / "log"); self.rig.mac = [late]
+            with self.assertRaisesRegex(cs.Stop, "Wi-Fi hasn't started"):
+                cs.run("late", rig=self.rig, base=self.base)
+
+    def test_old_fire_os_gets_the_build_without_whisper(self):
+        self.rig.lacks = "lacks setLogEventHandler"
+        self.go("too old for this hassmic-crumpet.zip")                       # an older zip, without the second build
+        self.assertFalse(self.rig.pushed)
+        with zipfile.ZipFile(self.build, "a") as z:
+            z.writestr("hassmic-nowhisper", "plain")
+        for lacks, want in (("lacks setLogEventHandler", b"plain"), ("", b"hassmic")):
+            rig = FakeRig(self.base / "log"); rig.lacks = lacks; sent = {}
+            rig.push = lambda dev, local, remote: sent.update({Path(remote).name: Path(local).read_bytes()})
+            cs.run("w" + str(len(lacks)), rig=rig, base=self.base)
+            self.assertEqual(sent["hassmic"], want); self.assertNotIn("hassmic-nowhisper", sent)
 
     def test_usb_may_vanish_once_wifi_is_up(self):
         real = cs.step_wifi
@@ -492,6 +517,18 @@ class Update(unittest.TestCase):
         self.go()                                                          # the same zip again
         self.assertIn("already has", self.said[-1]); self.assertEqual(self.boots, 1)
 
+    def test_the_whisper_check_reads_the_echos_own_library(self):
+        with zipfile.ZipFile(self.source, "a") as z:
+            z.writestr("hassmic-nowhisper", "bin plain")
+        lib = self.base / "libpryon.so"
+        lib.write_bytes(b"\x7fELF\0" + b"\0".join(b"WhisperApi_" + s.encode() for s in cs.WHISPER) + b"\0")
+        with mock.patch.object(cs, "PRYON", str(lib)):
+            self.go()
+            self.assertEqual(self.version(), "new")
+            lib.write_bytes(b"\x7fELF\0PryonApi_x\0")
+            self.go()
+            self.assertEqual(self.version(), "plain")
+
     def test_a_version_that_wont_start_is_replaced_by_the_old_one(self):
         self.broken = ("new",)
         self.go("The old one is back and running")
@@ -581,6 +618,36 @@ class Pieces(unittest.TestCase):
             with self.assertRaisesRegex(cs.Stop, "unsafe path"):
                 cs.get_installer(bad, True, temp)
             self.assertFalse((temp / "evil").exists())
+
+    def test_edited_installer_is_noticed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            temp = Path(temp); source = temp / "echo-mt8167-installer.zip"
+            with zipfile.ZipFile(source, "w") as z:
+                z.writestr("tools/patch_fireos_root_adb.py", "x"); z.writestr("manifest.json", "{}")
+            folder, details = cs.get_installer(source, True, temp)
+            (folder / "donor-cache").mkdir()                                  # files it makes itself are fine
+            self.assertEqual(cs.get_installer(source, True, temp)[1]["edited"], [])
+            (folder / "manifest.json").write_text('{"more": 1}')
+            self.assertEqual(cs.get_installer(source, True, temp)[1]["edited"], ["manifest.json"])
+
+    @unittest.skipUnless(os.name == "nt", "Windows only")
+    def test_windows_gets_a_libusb_that_pyusb_finds(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as temp, mock.patch.object(cs.Path, "home", lambda: Path(temp)), \
+                mock.patch.dict(os.environ), mock.patch.object(cs, "say"):
+            rig = cs.Rig.__new__(cs.Rig); rig.prepare_python()
+            code = "import usb.backend.libusb1 as b, sys; sys.exit(b.get_backend() is None)"
+            self.assertEqual(subprocess.run([rig.python, "-c", code]).returncode, 0)
+
+    def test_report_hides_windows_names_and_uuids_but_not_the_rest(self):
+        text = ('"path": "C:\\\\Users\\\\Dana Smith\\\\setups"\nRUN C:\\Users\\Dana Smith\\x C:/Users/Dana Smith/y D:\\Users\\other\\z\n'
+                "uuid=28eaea74-54cc-52fd-895a-1638643662ba\n2026-12-26 18:42:52 [G0TESTSERIAL0001] getprop ro.product.device -> 0 crumpet\n"
+                "getprop ro.serialno -> 0 G0TESTSERIAL0001\n2026-12-26 18:42:53 ok --serial ABCDEF123456\n")
+        with mock.patch.object(cs.Path, "home", lambda: "C:\\Users\\Dana Smith"):
+            out = cs.redact(text, dict(serial="G0TESTSERIAL0001"))
+        for secret in ("Dana", "Smith", "other", "28eaea74", "G0TEST", "ABCDEF123456"):
+            self.assertNotIn(secret, out)
+        self.assertIn("[serial]] getprop ro.product.device -> 0 crumpet", out)
+        self.assertIn("\n2026-12-26 18:42:53 ok", out)
 
     def test_old_python_stops_with_a_clear_message(self):
         with contextlib.redirect_stdout(io.StringIO()) as screen, mock.patch.object(cs.sys, "version_info", (3, 9, 18)):
