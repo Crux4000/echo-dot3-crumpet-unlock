@@ -28,9 +28,9 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > **Status: early test version.** Six people have reported finishing the setup on a real Echo, on both `pvt` and
 > `mp-prq` boards, from Linux and from Windows, and most say it's running in Home Assistant
 > ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues?q=is%3Aissue)). Thanks **@dzatoah**, **@thalele**,
-> **@BA0707**, **@MadKezza**, **@damatter** and **@sylv**. **One of them had an older bootloader** (April 2021,
-> [#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). `--update`, and hassmic on older Fire OS, have only been
-> tested against a simulated Echo.
+> **@BA0707**, **@MadKezza**, **@damatter** and **@sylv**. **One of them had an older bootloader** (April 2021)
+> and it works in Home Assistant, on Fire OS NS65741 ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). `--update`,
+> and hassmic on older Fire OS, have only been tested against a simulated Echo.
 
 ## Testers wanted
 
@@ -97,6 +97,8 @@ Step 1 tells you which one your Echo has.
 - **Older bootloaders come with older Fire OS versions.** On NS6548 the unlock worked, but hassmic crashed at start: that
   Fire OS has no whisper detection ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). The setup now checks for that
   and installs a build without it. **That build hasn't been tried on a real Echo yet**, so please report how it goes.
+  The same Echo works fully, wake word and replies included, since its owner put NS65741 on it by hand and kept the April 2021
+  bootloader.
 - **Something else?** Please open an issue with the build number. An Amazon update may move it to one that works, but can't be
   undone.
 - **Don't use `--no-button-fastboot`** to force it: an owner who did, and stopped before root, was left with no way back in.
