@@ -25,12 +25,13 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: early test version.** Six people have reported finishing the setup on a real Echo, on both `pvt` and
+> **Status: early test version.** Nine people have reported finishing the setup on a real Echo, on both `pvt` and
 > `mp-prq` boards, from Linux and from Windows, and most say it's running in Home Assistant
 > ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues?q=is%3Aissue)). Thanks **@dzatoah**, **@thalele**,
-> **@BA0707**, **@MadKezza**, **@damatter** and **@sylv**. **One of them had an older bootloader** (April 2021)
-> and it works in Home Assistant, on Fire OS NS65741 ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)). `--update`,
-> and hassmic on older Fire OS, have only been tested against a simulated Echo.
+> **@BA0707**, **@MadKezza**, **@damatter**, **@sylv**, **@demon1977**, **@pioneershahid** and **@gohamstergo**. **Two of them had
+> an older bootloader**: April 2021, fully working on Fire OS NS65741 ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)),
+> and October 2022, where the wake word needed a fix ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)).
+> That fix, `--update`, and the build for Fire OS without whisper detection haven't been reported working on a real Echo yet.
 
 ## Testers wanted
 
@@ -99,6 +100,9 @@ Step 1 tells you which one your Echo has.
   and installs a build without it. **That build hasn't been tried on a real Echo yet**, so please report how it goes.
   The same Echo works fully, wake word and replies included, since its owner put NS65741 on it by hand and kept the April 2021
   bootloader.
+- **On NS6559 "Alexa" didn't wake it**, though the action button worked: that Fire OS reports the wake word in its own way
+  ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)). Builds after beta 6 handle it, but that hasn't been confirmed on a
+  real Echo yet.
 - **Something else?** Please open an issue with the build number. An Amazon update may move it to one that works, but can't be
   undone.
 - **Don't use `--no-button-fastboot`** to force it: an owner who did, and stopped before root, was left with no way back in.
@@ -109,8 +113,9 @@ Step 1 tells you which one your Echo has.
   a `--report` to an issue at [echo-mt8167-installer](https://github.com/Devily0204/echo-mt8167-installer/issues), which is where it
   has to be added. NS6562 and NS6564 aren't in v1.0.4 ([#5](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/5)).
   Don't add it to the installer's files yourself: that check stops a patch being written to code nobody has looked at.
-- **USB never shows up, or keeps dropping:** put a plain **USB 2.0 hub** between the PC and the Echo. The soldered wires can't
-  always carry high-speed USB, and a cheap hub fixed it for one tester. See [docs/HARDWARE.md](docs/HARDWARE.md).
+- **USB keeps dropping, or `adb` never sees the Echo:** put a plain **USB 2.0 hub** between the PC and the Echo. The soldered
+  wires can't always carry high-speed USB, and a cheap hub fixed `adb` for one tester. It's worth a try if step 1 can't find the
+  Echo too, but nobody has confirmed it helps there: check the wires first. See [docs/HARDWARE.md](docs/HARDWARE.md).
 - **Ctrl+C does nothing in step 5:** that's on purpose, because stopping halfway could kill the Echo. The install also carries
   on if the window closes. Wait 20 minutes, then run the same command again and it tells you how it went.
 - **Keep the computer awake in step 5.** The setup tries to stop it sleeping, but closing a laptop's lid can still do it.

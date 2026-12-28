@@ -1,0 +1,122 @@
+diff --git a/src/hassmic/wake_pryon.c b/src/hassmic/wake_pryon.c
+index 1fd3e1e..6551f36 100644
+--- a/src/hassmic/wake_pryon.c
++++ b/src/hassmic/wake_pryon.c
+@@ -11,6 +11,7 @@
+ #include <string.h>
+ #include <time.h>
+ #include "pryon_api.h"
++#include "pryon_layout.h"
+ 
+ /* slot 0 keeps the names of the one decoder there was before */
+ static const char *const model_set[WAKE_SLOTS] = { "hassmic-ms", "hassmic-ms2" };
+@@ -80,8 +81,9 @@ static int pryon_afe_times(int slot, long *start, long *end)
+     return 1;
+ }
+ 
+-static void on_result(const char *decoderId, PryonEnumeratedResult *r)
++static void on_result(const char *decoderId, PryonEnumeratedResult *raw)
+ {
++    PryonEnumeratedResult fixed, *r = pryon_result(raw, &fixed);
+     int slot = 0;
+     while (slot < WAKE_SLOTS && (!decoderId || strcmp(decoderId, decoder[slot]))) slot++;
+     if (slot == WAKE_SLOTS) return;
+@@ -98,6 +100,7 @@ static int pryon_open(int slot, const char *manifest, wake_cb cb)
+     PryonMultichannelAudioFormat fmt;
+     callback = cb; sample_index[slot] = wake_fed();
+     PryonApi_SetLoggingCallback(on_log);
++    pryon_layout_init();
+     PryonApi_SetEnumeratedResultCallback(on_result);
+     if (PryonModelSet_New(model_set[slot], manifest, "")) return -1;
+     PryonDecoder_NewPryonMultichannelAudioFormat_Default(&fmt);
+diff --git a/src/include/pryon_layout.h b/src/include/pryon_layout.h
+new file mode 100644
+index 0000000..8c5f88f
+--- /dev/null
++++ b/src/include/pryon_layout.h
+@@ -0,0 +1,54 @@
++/* Which layout the keyword result has.  Fire OS NS6559's libpryon.so on the Echo Dot 3 refresh (crumpet) lays it out
++ * differently from the one pryon_api.h describes.  Found and proven on the Echo by demon1977:
++ * https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6
++ * Told apart by that library's own uuid, not by its version: cupcake's and crown's are 2.41 too, with the usual layout. */
++#ifndef PRYON_LAYOUT_H
++#define PRYON_LAYOUT_H
++#include <stddef.h>
++#include <string.h>
++#include "pryon_api.h"
++
++#define PRYON_NS6559_UUID "fb385baa-0208-5f79-8f39-0dee42a2768a"
++
++typedef struct PryonResultNs6559 {
++    uint8_t     _unknown00[0x10];
++    uint64_t    beginSampleIndex;   /* +0x10 */
++    uint64_t    endSampleIndex;     /* +0x18 */
++    uint8_t     _unknown20[0x04];
++    const char *keyword;            /* +0x24 */
++    uint8_t     _unknown28[0x04];
++    int32_t     detectionType;      /* +0x2c */
++    uint32_t    metadataSize;       /* +0x30 */
++    const void *metadata;           /* +0x34 */
++} PryonResultNs6559;
++
++#if __SIZEOF_POINTER__ == 4
++_Static_assert(offsetof(PryonResultNs6559, beginSampleIndex) == 0x10 && offsetof(PryonResultNs6559, endSampleIndex) == 0x18
++               && offsetof(PryonResultNs6559, keyword) == 0x24 && offsetof(PryonResultNs6559, detectionType) == 0x2c
++               && offsetof(PryonResultNs6559, metadataSize) == 0x30 && offsetof(PryonResultNs6559, metadata) == 0x34, "NS6559 layout");
++#endif
++
++static int pryon_ns6559;
++
++/* Before the result callback is set: it runs on the decoder's thread */
++static inline void pryon_layout_init(void)
++{
++    const char *a = PryonApi_GetAttributes();
++    pryon_ns6559 = a && strstr(a, PRYON_NS6559_UUID) != NULL;
++}
++
++/* The result as pryon_api.h has it: r itself, or on NS6559 its known fields in *out */
++static inline PryonEnumeratedResult *pryon_result(PryonEnumeratedResult *r, PryonEnumeratedResult *out)
++{
++    if (!pryon_ns6559) return r;
++    const PryonResultNs6559 *n = (const void *)r;
++    memset(out, 0, sizeof *out);
++    out->beginSampleIndex = n->beginSampleIndex;
++    out->endSampleIndex = n->endSampleIndex;
++    out->keyword = n->keyword;
++    out->detectionType = n->detectionType;
++    out->metadataSize = n->metadataSize;
++    out->metadata = n->metadata;
++    return out;
++}
++#endif
+diff --git a/src/tools/pryon_test.c b/src/tools/pryon_test.c
+index 5631688..b482296 100644
+--- a/src/tools/pryon_test.c
++++ b/src/tools/pryon_test.c
+@@ -15,6 +15,7 @@
+ #include <string.h>
+ #include <unistd.h>
+ #include "pryon_api.h"
++#include "pryon_layout.h"
+ 
+ #define DEFAULT_MANIFEST "/system/local/models/keyword/en-US/ALEXA/pryon.manifest"
+ 
+@@ -25,8 +26,9 @@ static void on_log(int level, const char *tag, const char *msg)
+     fprintf(stderr, "pryon[%d] %s: %s\n", level, tag ? tag : "", msg ? msg : "");
+ }
+ 
+-static void on_result(const char *decoderId, PryonEnumeratedResult *r)
++static void on_result(const char *decoderId, PryonEnumeratedResult *raw)
+ {
++    PryonEnumeratedResult fixed, *r = pryon_result(raw, &fixed);
+     hits++;
+     printf("RESULT decoder=%s keyword=%s type=%d begin=%llu end=%llu (%.2fs..%.2fs) meta=%u\n",
+            decoderId, r->keyword ? r->keyword : "(null)", r->detectionType,
+@@ -70,6 +72,7 @@ int main(int argc, char **argv)
+     const char *attrs = PryonApi_GetAttributes();
+     fprintf(stderr, "attributes: %s\n", attrs ? attrs : "(null)");
+     PryonApi_SetLoggingCallback(on_log);
++    pryon_layout_init();
+     PryonApi_SetEnumeratedResultCallback(on_result);
+ 
+     if ((rc = PryonModelSet_New("ms", manifest, ""))) { fprintf(stderr, "PryonModelSet_New -> %d\n", rc); return 1; }

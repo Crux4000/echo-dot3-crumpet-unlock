@@ -66,7 +66,7 @@ WHISPER = ("backlogWait", "createWhisperDetector", "deleteWhisperDetector", "loa
            "pushEndOfUtterance", "pushSessionEnd", "setEventHandler", "setLogEventHandler")
 WPA = "wpa_cli -p /data/misc/wifi/sockets -i wlan0"
 STEPS = ("fastboot", "recovery", "backup", "plan", "install", "boot", "wifi", "hassmic", "done")
-HUB_TIP = "If USB keeps dropping or never shows up, try a plain USB 2.0 hub between the PC and the Echo."
+HUB_TIP = "If USB keeps dropping, or the wires are fine and it still never shows up, try a plain USB 2.0 hub between the PC and the Echo."
 ISSUES = "https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues"
 RELEASES = "https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases"
 UDEV = 'SUBSYSTEM=="usb", ATTR{idVendor}=="0bb4", ATTR{idProduct}=="0c01", MODE="0666"'

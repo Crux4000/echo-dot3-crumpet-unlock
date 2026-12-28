@@ -57,7 +57,8 @@ completely. Tape the wires down before you move the board.
 
 The Echo tries to talk high-speed USB, and thin soldered wires can't always carry it. The signs are a device that never
 appears, keeps reconnecting, or drops partway through a copy. On one `pvt` unit, putting a **cheap USB 2.0 hub** between the
-PC and the Echo fixed it straight away. Keep the wires short too, and don't use a USB 3 hub for this test.
+PC and the Echo fixed `adb` straight away. That Echo never showed up in Fastboot, and its owner can't say whether the hub helps
+with that, so check your wiring first if step 1 can't find yours. Keep the wires short too, and don't use a USB 3 hub for this test.
 
 ### Why data-only
 

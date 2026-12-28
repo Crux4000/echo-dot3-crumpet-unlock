@@ -38,6 +38,7 @@ jobs:
           [ "$(git -C eda rev-parse HEAD)" = "$EDA_COMMIT" ]
           rm -rf eda/devices/crumpet
           cp -r postroot/hassmic/devices/crumpet eda/devices/crumpet
+          for p in "$PWD"/postroot/hassmic/patches/*.patch; do git -C eda apply -v "$p"; done
 
       - name: NDK cache
         id: ndk
@@ -101,7 +102,7 @@ jobs:
           crumpet, so hassmic would not start after a reboot.
           TXT
           cp LICENSE $P/LICENSE-echo-dot-assist
-          { echo "echo-dot-assist $EDA_COMMIT + echo-dot3-crumpet-unlock $GITHUB_SHA"; echo "built $(date -u +%FT%TZ)"; } > $P/BUILD-INFO
+          { echo "echo-dot-assist $EDA_COMMIT + this repo's postroot/hassmic/patches + echo-dot3-crumpet-unlock $GITHUB_SHA"; echo "built $(date -u +%FT%TZ)"; } > $P/BUILD-INFO
           (cd $P && sha256sum hassmic hassmic-nowhisper runas plugrun otatool mixcap mixplay pryon_test > SHA256SUMS)
           ls -l $P
           file $P/hassmic

@@ -1,9 +1,13 @@
 **Early test version. It can permanently brick your Echo**, so only use one you can afford to lose.
 
-Six people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows. One had an older
+Nine people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows. Two had an older
 bootloader.
 
-**New in beta 6.** Tested against a simulated Echo, not a real one. Thanks @damatter and @sylv for the reports behind these:
+**New in beta 7.** Not confirmed on a real Echo yet:
+- **"Alexa" now wakes Echos on Fire OS NS6559.** That version reports the wake word in its own way, and hassmic misread it. Thanks
+  @demon1977, who found the cause and proved the fix. Already set up? Run it with `--update`
+
+**From beta 6.** Tested against a simulated Echo, not a real one. Thanks @damatter and @sylv for the reports behind these:
 - **older Fire OS:** checks whether the Echo can detect whispering, and installs a hassmic build without it if not. On NS6548 the
   normal one crashed at start
 - **Windows:** installs the USB library that Fastboot needs by itself
