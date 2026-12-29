@@ -3,7 +3,11 @@
 Nine people have reported finishing the setup on a real Echo, on both board types, from Linux and from Windows. Two had an older
 bootloader.
 
-**New in beta 7.** Not confirmed on a real Echo yet:
+**New since beta 7.** Not tried on a real Echo yet:
+- the boot script that keeps ADB open no longer pushes hassmic's firewall rules out of first place, which logged a harmless
+  "lockdown re-applied" after each start. It's part of the boot image, so new setups get it and `--update` doesn't
+
+**From beta 7.** Confirmed on a real Echo, installed with `--update`:
 - **"Alexa" now wakes Echos on Fire OS NS6559.** That version reports the wake word in its own way, and hassmic misread it. Thanks
   @demon1977, who found the cause and proved the fix. Already set up? Run it with `--update`
 

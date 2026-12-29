@@ -31,7 +31,8 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > **@BA0707**, **@MadKezza**, **@damatter**, **@sylv**, **@demon1977**, **@pioneershahid** and **@gohamstergo**. **Two of them had
 > an older bootloader**: April 2021, fully working on Fire OS NS65741 ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)),
 > and October 2022, where the wake word needed a fix ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)).
-> That fix, `--update`, and the build for Fire OS without whisper detection haven't been reported working on a real Echo yet.
+> That fix and `--update` over Wi-Fi are now confirmed on a real Echo. The build for Fire OS without whisper detection hasn't
+> been reported working on one yet.
 
 ## Testers wanted
 
@@ -101,8 +102,8 @@ Step 1 tells you which one your Echo has.
   The same Echo works fully, wake word and replies included, since its owner put NS65741 on it by hand and kept the April 2021
   bootloader.
 - **On NS6559 "Alexa" didn't wake it**, though the action button worked: that Fire OS reports the wake word in its own way
-  ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)). Builds after beta 6 handle it, but that hasn't been confirmed on a
-  real Echo yet.
+  ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)). Beta 7 fixes it, confirmed on a real Echo.
+  Already set up? Run it with `--update`.
 - **Something else?** Please open an issue with the build number. An Amazon update may move it to one that works, but can't be
   undone.
 - **Don't use `--no-button-fastboot`** to force it: an owner who did, and stopped before root, was left with no way back in.

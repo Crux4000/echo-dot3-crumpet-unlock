@@ -25,9 +25,13 @@ while :; do
         $WPA reassociate >/dev/null 2>&1
         log "re-enabled saved Wi-Fi networks"
     fi
+    # hassmic's firewall (lockdown.sh) must have its own rules first in INPUT and loads them again when they are not:
+    # with it, ours go at the end. -w waits for the xtables lock; without it a busy lock looks like "rule missing" and
+    # could add a duplicate.
+    if [ -f /data/local/hassmic/hassmic.conf ]; then add=-A; else add=-I; fi
     for net in 192.168.0.0/16 10.0.0.0/8 172.16.0.0/12; do
-        $IPT -C INPUT -i wlan0 -p tcp -s "$net" --dport 5555 -j ACCEPT 2>/dev/null \
-            || $IPT -I INPUT -i wlan0 -p tcp -s "$net" --dport 5555 -j ACCEPT 2>/dev/null
+        $IPT -w -C INPUT -i wlan0 -p tcp -s "$net" --dport 5555 -j ACCEPT 2>/dev/null \
+            || $IPT -w $add INPUT -i wlan0 -p tcp -s "$net" --dport 5555 -j ACCEPT 2>/dev/null
     done
     "$BB" sleep 15
 done
