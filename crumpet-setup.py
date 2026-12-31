@@ -218,7 +218,8 @@ class Rig:
 
     def __init__(self, log):
         self.log = log
-        self.adb_path = shutil.which("adb")
+        found = shutil.which("adb")
+        self.adb_path = found and os.path.abspath(found)  # Windows can answer ".\\adb.EXE", and the tools run in another folder
         if not self.adb_path:
             raise Stop("adb isn't installed. Get Android platform-tools (Ubuntu: sudo apt install adb) and make sure "
                        "'adb' runs in this window.")
