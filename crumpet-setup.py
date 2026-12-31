@@ -780,7 +780,7 @@ def step_wifi(rig, folder, state):
         return
     if "PONG" not in rig.shell(dev, WPA + " ping"):
         raise Stop("The Echo's Wi-Fi service isn't answering. Wait a minute and run this again.")
-    ssid = ask("Wi-Fi name (2.4 GHz only, exactly as it appears): ")
+    ssid = ask("Wi-Fi name (exactly as it appears; if 5 GHz won't connect, try 2.4 GHz): ")
     password = getpass.getpass("Wi-Fi password (hidden): ")
     if not ssid or not 8 <= len(password) <= 63:
         raise Stop("The name can't be empty and a WPA password is 8 to 63 characters. Nothing was changed.")
@@ -802,7 +802,7 @@ def step_wifi(rig, folder, state):
         if ip:
             break
     if not ip:
-        raise Stop("No IP address after 90 seconds. Check the name, the password and that it's 2.4 GHz, then run this again.")
+        raise Stop("No IP address after 90 seconds. Check the name and the password, or try a 2.4 GHz network, then run this again.")
     state["ip"] = ip
     say(f"On Wi-Fi at {ip}.")
 

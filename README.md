@@ -25,10 +25,11 @@ You need a soldering iron, a PC with Python 3.10+, and an Echo you're prepared t
 > it at your own risk, with no warranty. Only do this to an Echo you own.
 
 > [!IMPORTANT]
-> **Status: early test version.** Nine people have reported finishing the setup on a real Echo, on both `pvt` and
+> **Status: early test version.** Thirteen people have reported finishing the setup on a real Echo, on both `pvt` and
 > `mp-prq` boards, from Linux and from Windows, and most say it's running in Home Assistant
 > ([reports](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues?q=is%3Aissue)). Thanks **@dzatoah**, **@thalele**,
-> **@BA0707**, **@MadKezza**, **@damatter**, **@sylv**, **@demon1977**, **@pioneershahid** and **@gohamstergo**. **Two of them had
+> **@BA0707**, **@MadKezza**, **@damatter**, **@sylv**, **@demon1977**, **@pioneershahid**, **@gohamstergo**,
+> **@AsteroidOrangeJuice**, **@SSSchnorcher**, **@BSRes** and **@ThaDean94**. **Two of them had
 > an older bootloader**: April 2021, fully working on Fire OS NS65741 ([#4](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/4)),
 > and October 2022, where the wake word needed a fix ([#6](https://github.com/Crux4000/echo-dot3-crumpet-unlock/issues/6)).
 > That fix and `--update` over Wi-Fi are now confirmed on a real Echo. The build for Fire OS without whisper detection hasn't
@@ -74,7 +75,7 @@ If it stops, fix what it says and run the same command again. It picks up where 
    - `echo-mt8167-installer.zip` **v1.0.4** from its [Releases page](https://github.com/Devily0204/echo-mt8167-installer/releases). Read that page too: it's a separate project with its own terms.
    - `hassmic-crumpet.zip` from [this repo's Releases page](https://github.com/Crux4000/echo-dot3-crumpet-unlock/releases).
 3. **Install `adb`.** Ubuntu/Debian: `sudo apt install adb python3-venv`. Windows: Android platform-tools, on your PATH, plus
-   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Two people have done it from Windows; Linux has had more use.
+   the WinUSB driver for `0BB4:0C01` using [Zadig](https://zadig.akeo.ie). Four people have done it from Windows; Linux has had more use.
 4. **Run it.**
    - Linux: `./setup.sh --name kitchen`
    - Windows: double-click `Setup-Windows.bat`. It asks for the Echo's name.
